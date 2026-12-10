@@ -2,7 +2,7 @@
 
 Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction. Dependency-free Python CLI (`uvcw`) plus a GitHub Action.
 
-Version 1.1.0 prunes first and only cleans packages when the cache is still over budget. Dry runs explain when their package projections depend on pruning.
+Version 1.2.0 adds uv 0.14 `CACHEDIR.TAG` readiness checks, `--keep` glob patterns, `uvcw report --buckets`, and cross-platform Action `mode: doctor` alongside prune-first LRU eviction.
 
 ![uvcw report](docs/report.png)
 
@@ -21,7 +21,7 @@ uv's docs say it is [never safe to modify the cache directly](https://docs.astra
 ```console
 $ uv tool install uv-cache-warden
 $ uvcw --version
-uvcw 1.1.0
+uvcw 1.2.0
 ```
 
 Or run it without installing:

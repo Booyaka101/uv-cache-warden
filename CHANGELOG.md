@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-10
+
+### Added
+
+- `uv 0.14` readiness: `check_cachedir_tag()` validation in `discovery.py`, a `CACHEDIR.TAG`
+  preflight check in `uvcw doctor` (warns on uv <0.14, fails on uv >=0.14 when missing or
+  invalid in a non-empty cache), and a targeted `uvcw doctor` hint in `gc` when uv rejects a
+  missing or invalid cache tag.
+- `--keep` glob/wildcard matching (`nvidia-*`, `torch*`) on normalized package names, plus
+  comma/semicolon splitting on the CLI (`--keep a,b`) matching `UVCW_KEEP` and the Action.
+- `uvcw report --buckets` per-bucket table (`packages`, `pruneable`, `protected`, `cas`,
+  `obsolete`, `other`), `pruneable_bytes` reporting on `report` and `gc --dry-run`, and
+  `stat_errors` surfacing for unreadable or `MAX_PATH`-truncated entries.
+- `"schema_version": 1` on `report`, `gc`, and `doctor` JSON payloads.
+- Composite Action `mode: doctor`, adaptive `fmt_bytes()` job summaries with `bound_by` and
+  shortfall explanations, Python 3.14 classifier and CI matrix coverage, and a 3-OS Action
+  matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+
+### Changed
+
+- `gc` prints its initial cache/budget header before streaming mutating `uv cache prune` and
+  `uv cache clean` output, and clears progress lines before invoking `uv`.
+- Eliminated redundant `uv cache size` subprocess calls across `cli.py`, `gc.py`, and
+  `report.py`, streamed `report` progress during `attribute.build()`, and stopped retaining
+  full `Attribution.links` lists during `report.scan()`.
+- Raised `MAX_ROUNDS` from 3 to 10 (stopping immediately on zero progress or zero evictions)
+  so cross-package hardlinks in `content-addressed-cache` do not stall early.
+- The Action defaults to `1.2.0`, passes `--no-cache` (and `--reinstall` for `local`) to
+  `uv tool install`, probes runnable `python3`/`python` to avoid the Windows Store stub, and
+  uses Bash 3.2-safe empty-array expansion (`${args[@]+"${args[@]}"}`) for macOS runners.
+- Updated `README.md` (`setup-uv@v10.4.2`, `uv 0.13.13`, `if: always()`, PyTorch/CUDA, cron,
+  and Docker recipes) and `docs/upstream-notes.md`.
+
+### Fixed
+
+- Older bucket generations (e.g. `wheels-v6` alongside `wheels-v7`) and unknown buckets are
+  no longer merged into active buckets or attributed to live packages.
+- Sidecar pruning in `attribute.py` only skips `src` at version depth so a package literally
+  named `src` is attributed normally.
+- On Windows, `sizing.py` reuses `entry.stat()` for reparse points while keeping `os.stat()`
+  on non-reparse directories and files so NTFS index allocations match `uv cache size`,
+  counts `OSError` drops in `stat_errors`, and checks `%LOCALAPPDATA%\uv\cache` before
+  `~/.cache/uv`.
+- `atime` frozen detection now samples only regular files using nanosecond timestamps, and
+  `doctor` unescapes octal sequences (`\040`, etc.) in `/proc/self/mounts`.
+- CLI syntax errors now exit with code `1` so exit `2` is exclusively `--fail-over`, `--min-free`
+  flags empty caches on full disks as over budget, `gc.to_json()` reads final-scan
+  unattributed/protected totals, `--json-file` parent/writability is checked before mutation,
+  and `Uv.discover` / `resolve_cache_dir` handle Windows forward-slash paths and multiline output.
+
 ## [1.1.0] - 2026-10-17
 
 ### Changed
@@ -131,6 +181,7 @@ First release.
   previously printed the projection and stopped, which read as success even while `--fail-over`
   was exiting 2.
 
+[1.2.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.2
