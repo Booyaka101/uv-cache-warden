@@ -7,6 +7,8 @@ the path holds at least one directory whose name matches a known uv bucket.
 
 import os
 import re
+import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -51,6 +53,9 @@ PROTECTED_PREFIXES = frozenset({"python", "osv"})
 
 _BUCKET_RE = re.compile(r"^(?P<prefix>[a-z][a-z-]*)-v(?P<version>\d+)$")
 
+CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+"""Standard 43-byte header required by CACHEDIR.TAG (bford.info/cachedir) and uv >= 0.14.0."""
+
 
 class DiscoveryError(Exception):
     """The cache directory could not be located, or is not a uv cache."""
@@ -67,9 +72,40 @@ class CacheLayout:
     """Bucket prefix -> the versioned directory name actually on disk."""
     unknown: List[str]
     """Directory entries that look like buckets but are not in BUCKET_PREFIXES."""
+    obsolete_buckets: Tuple[str, ...] = ()
+    """Older versioned generations of known bucket prefixes coexisting on disk."""
 
     def path(self, prefix: str) -> Optional[Path]:
         return self.buckets.get(prefix)
+
+
+def check_cachedir_tag(root: Path) -> Tuple[str, str]:
+    """Validate `<root>/CACHEDIR.TAG` without following symlinks.
+
+    Returns ``("ok", detail)``, ``("missing", detail)``, or ``("invalid", detail)``.
+    """
+    tag = Path(root) / "CACHEDIR.TAG"
+    try:
+        st = os.lstat(str(tag))
+    except FileNotFoundError:
+        return ("missing", "CACHEDIR.TAG is missing in {}".format(root))
+    except OSError as exc:
+        return ("invalid", "cannot stat CACHEDIR.TAG: {}".format(exc))
+
+    if stat.S_ISLNK(st.st_mode):
+        return ("invalid", "CACHEDIR.TAG must be a regular file, not a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        return ("invalid", "CACHEDIR.TAG is not a regular file")
+
+    try:
+        with open(str(tag), "rb") as handle:
+            header = handle.read(len(CACHEDIR_TAG_SIGNATURE))
+    except OSError as exc:
+        return ("invalid", "cannot read CACHEDIR.TAG: {}".format(exc))
+
+    if header != CACHEDIR_TAG_SIGNATURE:
+        return ("invalid", "CACHEDIR.TAG does not match the standard signature")
+    return ("ok", "valid CACHEDIR.TAG present")
 
 
 def bucket_prefix(name: str) -> Optional[str]:
@@ -91,10 +127,15 @@ def candidate_dirs() -> List[Tuple[str, Path]]:
     if xdg:
         out.append(("$XDG_CACHE_HOME/uv", Path(xdg) / "uv"))
     home = Path(os.path.expanduser("~"))
-    out.append(("~/.cache/uv", home / ".cache" / "uv"))
     local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
-        out.append((r"%LOCALAPPDATA%\uv\cache", Path(local_appdata) / "uv" / "cache"))
+    if sys.platform == "win32":
+        if local_appdata:
+            out.append((r"%LOCALAPPDATA%\uv\cache", Path(local_appdata) / "uv" / "cache"))
+        out.append(("~/.cache/uv", home / ".cache" / "uv"))
+    else:
+        out.append(("~/.cache/uv", home / ".cache" / "uv"))
+        if local_appdata:
+            out.append((r"%LOCALAPPDATA%\uv\cache", Path(local_appdata) / "uv" / "cache"))
     return out
 
 
@@ -118,8 +159,11 @@ def discover_cache_dir(
             return resolved, "uv cache dir"
 
     for source, path in candidate_dirs():
-        if path.is_dir():
-            return path, source
+        try:
+            if path.is_dir():
+                return path, source
+        except OSError:
+            continue
 
     raise DiscoveryError(
         "Could not locate uv's cache. Tried `uv cache dir` and the documented fallbacks "
@@ -137,15 +181,23 @@ def load_layout(
     bucket from an already-validated cache; its remaining files still count toward the budget.
     """
     root = Path(root)
-    if not root.exists():
-        raise DiscoveryError("Cache directory does not exist: {}".format(root))
-    if not root.is_dir():
-        raise DiscoveryError("Cache path is not a directory: {}".format(root))
+    try:
+        if not root.exists():
+            raise DiscoveryError("Cache directory does not exist: {}".format(root))
+        if not root.is_dir():
+            raise DiscoveryError("Cache path is not a directory: {}".format(root))
 
-    resolved = root.resolve()
+        resolved = root.resolve()
+    except OSError as exc:
+        raise DiscoveryError("Cannot inspect cache directory {}: {}".format(root, exc))
+
     if resolved.parent == resolved:
         raise DiscoveryError("Refusing to treat a filesystem root as a cache: {}".format(resolved))
-    if resolved == Path(os.path.expanduser("~")).resolve():
+    try:
+        home_resolved: Optional[Path] = Path(os.path.expanduser("~")).resolve()
+    except OSError:
+        home_resolved = None
+    if home_resolved is not None and resolved == home_resolved:
         raise DiscoveryError(
             "Refusing to treat your home directory as a cache: {}".format(resolved)
         )
@@ -153,6 +205,7 @@ def load_layout(
     buckets: Dict[str, Path] = {}
     bucket_names: Dict[str, str] = {}
     bucket_versions: Dict[str, int] = {}
+    seen_known: Dict[str, List[str]] = {}
     unknown: List[str] = []
     try:
         entries = sorted(os.scandir(root), key=lambda e: e.name)
@@ -160,7 +213,10 @@ def load_layout(
         raise DiscoveryError("Cannot read cache directory {}: {}".format(root, exc))
 
     for entry in entries:
-        if not entry.is_dir(follow_symlinks=False):
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
             continue
         match = _BUCKET_RE.match(entry.name)
         if match is None:
@@ -169,6 +225,7 @@ def load_layout(
         if prefix not in BUCKET_PREFIXES:
             unknown.append(entry.name)
             continue
+        seen_known.setdefault(prefix, []).append(entry.name)
         # Keep the highest version if uv ever leaves two generations behind.
         version = int(match.group("version"))
         if version >= bucket_versions.get(prefix, -1):
@@ -176,10 +233,19 @@ def load_layout(
             bucket_names[prefix] = entry.name
             bucket_versions[prefix] = version
 
+    obsolete_buckets = tuple(
+        sorted(
+            name
+            for prefix, names in seen_known.items()
+            for name in names
+            if name != bucket_names[prefix]
+        )
+    )
+
     if not buckets and not allow_empty:
         raise DiscoveryError(
-            "{} contains no uv cache buckets (expected directories such as wheels-v6, "
-            "sdists-v9 or archive-v0). Refusing to touch it.".format(root)
+            "{} contains no uv cache buckets (expected directories such as wheels-v*, "
+            "sdists-v* or archive-v*). Refusing to touch it.".format(root)
         )
 
     return CacheLayout(
@@ -188,4 +254,5 @@ def load_layout(
         buckets=buckets,
         bucket_names=bucket_names,
         unknown=unknown,
+        obsolete_buckets=obsolete_buckets,
     )

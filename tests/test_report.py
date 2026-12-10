@@ -3,8 +3,9 @@ import os
 import time
 
 from uv_cache_warden import report
+from uv_cache_warden.style import Progress
 
-from conftest import write_file
+from conftest import FakeUv, write_file
 
 HOUR = 3600.0
 
@@ -143,3 +144,104 @@ def test_the_cache_root_itself_is_counted(cache):
 
     assert walked[0][1] == ()
     assert result.buckets[report.ROOT_BUCKET].dirs >= 1
+
+
+def test_obsolete_and_unknown_buckets_stay_unattributed_under_literal_names(cache):
+    cache.add_package("rich", size=20_000)
+    # Coexisting older generation of wheels-v6 and an unknown future bucket.
+    write_file(cache.root / "wheels-v5" / "pypi" / "rich" / "1.0.0.whl", 45_000)
+    write_file(cache.root / "future-v1" / "payload.bin", 35_000)
+
+    layout = cache.layout()
+    assert layout.obsolete_buckets == ("wheels-v5",)
+    assert layout.unknown == ["future-v1"]
+
+    result = report.scan(layout)
+    assert "wheels-v5" in result.buckets
+    assert "future-v1" in result.buckets
+    assert result.buckets["wheels-v5"].disk_bytes >= 45_000
+    assert result.buckets["future-v1"].disk_bytes >= 35_000
+    # Obsolete wheels-v5 must not inflate rich's attributed size or wheels-v6 bucket.
+    assert result.packages["rich"].usage.disk_bytes < 45_000
+    assert result.unattributed.disk_bytes >= 80_000
+    assert result.pruneable_bytes >= 45_000
+    # Unknown buckets are NOT counted as pruneable.
+    assert result.pruneable_bytes < result.buckets["wheels-v5"].disk_bytes + result.buckets["future-v1"].disk_bytes + 10_000
+
+    payload = report.to_json(result)
+    assert payload["schema_version"] == 1
+    assert "wheels-v5" in payload["buckets"]
+    assert "future-v1" in payload["buckets"]
+    assert payload["pruneable_bytes"] == result.pruneable_bytes
+
+
+def test_scan_omits_recorded_links_and_streams_and_finishes_progress(cache):
+    import io
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    cache.add_package("rich", size=10_000)
+    stream = FakeTTY()
+    progress = Progress(stream=stream, delay=0.0)
+    uv = FakeUv(cache_dir=cache.root, size=10_000)
+    result = report.scan(cache.layout(), uv=uv, progress=progress)
+
+    assert result.attribution.links == []
+    assert not progress._shown
+
+
+def test_scan_skips_redundant_uv_cache_size_when_uv_total_checked(cache):
+    cache.add_package("rich", size=10_000)
+    uv = FakeUv(cache_dir=cache.root, size=99_999)
+    result = report.scan(cache.layout(), uv=uv, uv_total=12_345, uv_total_checked=True)
+
+    assert result.uv_consulted is True
+    assert result.uv_cache_size == 12_345
+    assert ["cache", "size"] not in uv.calls
+    assert ["--version"] in uv.calls
+
+    # Also handles uv_total=None when uv cache size is unsupported.
+    uv2 = FakeUv(cache_dir=cache.root, size=99_999)
+    result2 = report.scan(cache.layout(), uv=uv2, uv_total=None, uv_total_checked=True)
+    assert result2.uv_consulted is True
+    assert result2.uv_cache_size is None
+    assert ["cache", "size"] not in uv2.calls
+
+
+def test_render_show_buckets_and_pruneable_and_stat_error_notes(cache, monkeypatch):
+    cache.add_package("rich", size=20_000)
+    write_file(cache.root / "environments-v2" / "env1" / "bin", 15_000)
+    write_file(cache.root / "builds-v0" / "b1" / "out", 10_000)
+    write_file(cache.root / "files-v0" / "ab" / "blob", 8_000)
+    write_file(cache.root / "python-v1" / "py314" / "python", 25_000)
+    write_file(cache.root / "wheels-v5" / "pypi" / "old" / "old.whl", 12_000)
+    write_file(cache.root / "future-v1" / "x", 5_000)
+
+    result = report.scan(cache.layout())
+    result.stat_errors = 3
+    text = report.render(result, show_buckets=True)
+
+    assert "BUCKET" in text and "ROLE" in text
+    assert "packages" in text
+    assert "pruneable" in text
+    assert "protected" in text
+    assert "cas" in text
+    assert "obsolete" in text
+    assert "other" in text
+    assert "environments-v2" in text
+    assert "builds-v0" in text
+    assert "3 path(s) could not be read or stat'd" in text
+
+    payload = report.to_json(result)
+    assert payload["stat_errors"] == 3
+    assert payload["schema_version"] == 1
+
+
+def test_reclaim_footnote_mentions_venv_hardlinks(cache):
+    cache.add_package("rich", size=50_000)
+    result = report.scan(cache.layout())
+    result.total.reclaim_bytes = 0
+    text = report.render(result)
+    assert ".venv" in text

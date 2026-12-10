@@ -2,7 +2,7 @@
 
 Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction. Dependency-free Python CLI (`uvcw`) plus a GitHub Action.
 
-Version 1.1.0 prunes first and only cleans packages when the cache is still over budget. Dry runs explain when their package projections depend on pruning.
+Version 1.2.0 adds uv 0.14 `CACHEDIR.TAG` readiness checks, `--keep` glob patterns, `uvcw report --buckets`, and cross-platform Action `mode: doctor` alongside prune-first LRU eviction.
 
 ![uvcw report](docs/report.png)
 
@@ -12,7 +12,7 @@ uv's cache can grow well beyond the space available on a runner. [astral-sh/uv#5
 
 Warden measures the cache, prunes first when over budget, then selects cold packages only if more space is needed. That avoids discarding reusable packages when native pruning alone is enough.
 
-The upstream automatic-pruning proposal, [#20116](https://github.com/astral-sh/uv/pull/20116), is still open as of 2026-10-17. Native pruning also removes cached environments, temporary build environments and obsolete buckets. It does not evict old wheel versions that remain referenced. A budget over those packages stays an external job.
+The upstream automatic-pruning proposal, [#20116](https://github.com/astral-sh/uv/pull/20116), is still open as of 2026-12-10. Native pruning also removes cached environments, temporary build environments and obsolete buckets. It does not evict old wheel versions that remain referenced. A budget over those packages stays an external job.
 
 uv's docs say it is [never safe to modify the cache directly](https://docs.astral.sh/uv/concepts/cache/). uv-cache-warden never unlinks a file. Every deletion is a `uv cache clean <package>` or `uv cache prune`, without `--ci` or `--force`. uv retains control of mutations and locking.
 
@@ -21,7 +21,7 @@ uv's docs say it is [never safe to modify the cache directly](https://docs.astra
 ```console
 $ uv tool install uv-cache-warden
 $ uvcw --version
-uvcw 1.1.0
+uvcw 1.2.0
 ```
 
 Or run it without installing:
@@ -69,7 +69,9 @@ unattributed         52.0 KiB    <1%
 TOTAL               307.5 MiB         (uv cache size: 307.5 MiB)
 ```
 
-`--json` gives the same data with per-package `disk_bytes`, `physical_bytes`, `reclaim_bytes`, `age_seconds`, a bucket inventory and the reconciliation delta against `uv cache size`. `--json-file PATH` writes that alongside the table instead of replacing it, which is what you want in a CI log.
+`--buckets` prints a per-bucket breakdown sorted by size so you can see how much sits in package buckets versus pruneable buckets (`environments-*`, `builds-*`, obsolete generations, unreferenced `archive-*`), `files-*`, or protected buckets.
+
+`--json` gives the same data with per-package `disk_bytes`, `physical_bytes`, `reclaim_bytes`, `age_seconds`, a bucket inventory (plus `pruneable_bytes`) and the reconciliation delta against `uv cache size`. `--json-file PATH` writes that alongside the table instead of replacing it, which is what you want in a CI log.
 
 ### `uvcw gc`
 
@@ -101,7 +103,7 @@ A real run prunes first; projected package evictions may disappear.
 
 Drop `--dry-run` and it runs `uv cache prune` first, re-measures, reloads the bucket layout and rescans attribution. If that meets the budget, no package is cleaned. Otherwise it cleans eligible packages oldest-first, re-measures for up to three rounds, and prunes once more only if at least one clean succeeded. The `Removed ...` and `Pruning cache at:` lines come from uv itself, streamed through so a wait on the cache lock is visible.
 
-This real uv 0.13.1 run used an isolated cache containing `idna==3.7` and `mdurl==0.1.2`, plus a 64 KiB obsolete-bucket test fixture. Selected output, also shown in the screenshot above:
+This captured run (uv 0.13.1) used an isolated cache containing `idna==3.7` and `mdurl==0.1.2`, plus a 64 KiB obsolete-bucket test fixture. Selected output, also shown in the screenshot above:
 
 ```console
 $ uvcw gc --max-size 416768 --fail-over
@@ -155,7 +157,7 @@ The screenshot shows the full check on the same isolated cache. It includes a ti
 
 Two of those checks are worth knowing about before you trust a budget. **reconciliation** compares our total against `uv cache size`; they should agree exactly. **access times** says whether LRU is real here: on Windows, NTFS last-access updates are off by default, and plenty of Linux mounts are `noatime`, in which case eviction falls back to write order and `uvcw gc` says so in its header too.
 
-`doctor` exits 1 if any check fails, so it works as a preflight step.
+`doctor` also checks `CACHEDIR.TAG` in nonempty caches: `uv >= 0.14.0` refuses to run `uv cache prune` or `uv cache clean` without `--force` when `CACHEDIR.TAG` is missing or invalid, so `doctor` fails on `uv >= 0.14.0` (and warns on earlier versions) if that tag is absent. `doctor` exits 1 if any check fails, so it works as a preflight step.
 
 ### Output
 
@@ -164,22 +166,30 @@ Colour is on for terminals and off everywhere else. `NO_COLOR` disables it, `FOR
 ## GitHub Action
 
 ```yaml
-- uses: astral-sh/setup-uv@v10.0.1
+- uses: astral-sh/setup-uv@v10.4.2
+  with:
+    enable-cache: true
 - run: uv sync
 
 - uses: Booyaka101/uv-cache-warden@v1
+  if: always()
   with:
     max-size: 4GB
     min-age: 3d
-    keep: torch
+    keep: torch,nvidia-*
 ```
 
-Inputs: `max-size`, `min-free`, `min-age`, `keep` (comma-separated), `mode` (`gc`, `dry-run` or `report`), `fail-over`, `no-prune`, `cache-dir`, `timeout`, `version`, `summary`. Set `no-prune: "true"` to skip both native pruning stages.
-Outputs: `size-before`, `size-after`, `reclaimed`, `evicted`, `over-budget`, `json-path`. Their names and types are unchanged. The default summary includes each prune stage and its measured result; dry-run summaries distinguish measured cache size from conditional package projections.
+Inputs: `max-size`, `min-free`, `min-age`, `keep` (comma-separated names or globs such as `nvidia-*`), `mode` (`gc`, `dry-run`, `report` or `doctor`), `fail-over`, `no-prune`, `cache-dir`, `timeout`, `version`, `summary`. Set `no-prune: "true"` to skip both native pruning stages. `mode: doctor` checks cache health (including `CACHEDIR.TAG`) without requiring `max-size` or `min-free`.
+Outputs: `size-before`, `size-after`, `reclaimed`, `evicted`, `over-budget`, `json-path`. Their names and types are unchanged. The default summary includes each prune stage and its measured result, `bound_by`, and shortfall details when still over budget; dry-run summaries distinguish measured cache size from conditional package projections.
 
-A self-hosted runner that keeps its cache between jobs is the case this exists for:
+On GitHub-hosted runners using `setup-uv` with `enable-cache: true`, `setup-uv` saves the cache in a post-job step, so running `uv-cache-warden` with `if: always()` trims the cache before `setup-uv` snapshots it, even if a build or test step fails. On persistent self-hosted runners that keep their cache between jobs, set `enable-cache: false` on `setup-uv` and enforce a disk budget directly:
 
 ```yaml
+- uses: astral-sh/setup-uv@v10.4.2
+  with:
+    enable-cache: false
+- run: uv sync
+
 - uses: Booyaka101/uv-cache-warden@v1
   if: always()
   with:
@@ -188,6 +198,36 @@ A self-hosted runner that keeps its cache between jobs is the case this exists f
 ```
 
 `version: local` installs from the checkout instead of PyPI, which is how this repository tests its own action.
+
+## Recipes
+
+### PyTorch and CUDA ML caches
+
+Keep CUDA runtime wheels and PyTorch warm while evicting older or unused dependencies:
+
+```console
+$ uvcw gc --max-size 40GB --keep 'torch,nvidia-*' --min-age 14d
+```
+
+`--keep` is repeatable, accepts comma-separated names, and matches normalized glob patterns such as `nvidia-*`.
+
+### Cron or systemd timer
+
+Cron jobs and systemd services run with a minimal `PATH`, so set `UVCW_UV` (or pass `--uv`) and `UVCW_CACHE_DIR` explicitly when running outside an interactive shell:
+
+```cron
+15 3 * * * UVCW_UV=/home/dev/.local/bin/uv /home/dev/.local/bin/uvcw gc --max-size 20GB --min-free 50GB --min-age 7d
+```
+
+### Docker persistent cache maintenance
+
+When mounting a shared uv cache volume across builds or maintenance containers, trim it against the volume's budget after `uv sync`:
+
+```dockerfile
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked && \
+    uvx uv-cache-warden gc --cache-dir /root/.cache/uv --max-size 8GB --min-age 7d
+```
 
 ## Configuration
 
@@ -201,13 +241,13 @@ Flags win; environment variables fill in defaults. There is no config file.
 | `UVCW_MAX_SIZE` | `gc --max-size` |
 | `UVCW_MIN_FREE` | `gc --min-free` |
 | `UVCW_MIN_AGE` | `gc --min-age` |
-| `UVCW_KEEP` | `gc --keep`, comma-separated |
+| `UVCW_KEEP` | `gc --keep`, comma-separated names or globs |
 
-Package names use uv's normalization: case is ignored and runs of `.`, `_` and `-` are equivalent. For example, `--keep zope.interface` also protects `zope-interface` from package cleaning. `--timeout` and `UVCW_TIMEOUT` apply to every command, including `doctor`, and must be finite positive seconds within the platform's timeout limit. Cancelling a run stops and reaps its uv child before returning; it cannot undo cache changes uv already made.
+Package names use uv's normalization: case is ignored and runs of `.`, `_` and `-` are equivalent. For example, `--keep zope.interface` also protects `zope-interface` from package cleaning. `--keep` on the CLI is repeatable, accepts comma-separated lists (`--keep torch,nvidia-*`), and supports glob patterns (`*`, `?`, `[...]`) on normalized names. `--timeout` and `UVCW_TIMEOUT` apply to every command, including `doctor`, and must be finite positive seconds within the platform's timeout limit. Cancelling a run stops and reaps its uv child before returning; it cannot undo cache changes uv already made.
 
 Sizes accept `10GB`, `4GiB`, `500MiB` or a bare byte count; decimal units are powers of 1000 and binary units powers of 1024. Durations accept `s`, `m`, `h`, `d`, `w`.
 
-Exit codes: `0` success, `1` uvcw could not do its job (no `uv`, no cache, bad arguments), `2` still over budget and `--fail-over` was given. A package uv refuses to clean is logged, skipped and named in the summary; it does not change the exit code, so use `--fail-over` if you need CI to notice.
+Exit codes: `0` success, `1` uvcw could not do its job (bad arguments, invalid flags, no `uv`, no cache, or a failed `doctor` check), `2` still over budget and `--fail-over` was given (reserved exclusively for `--fail-over`). A package uv refuses to clean is logged, skipped and named in the summary; it does not change the exit code, so use `--fail-over` if you need CI to notice.
 
 The cache directory is found by running `uv cache dir`. An ordinary command failure falls back to `$UV_CACHE_DIR`, `$XDG_CACHE_HOME/uv`, `~/.cache/uv` and `%LOCALAPPDATA%\uv\cache`, in that order. A timeout or missing executable stops the command instead. Initial discovery refuses a directory containing no recognisable uv bucket, your home directory and a filesystem root. After uv mutates an already-validated cache, refreshing its inventory permits no remaining buckets; any remaining files still count toward the budget.
 
@@ -233,7 +273,7 @@ Package attribution comes from uv's own layout. `wheels-*/<kind>/<package>/`, `s
 
 - **Source distributions from a URL, a local path or Git are not attributed.** uv identifies those by reading a msgpack blob inside the entry, and uvcw is stdlib-only. Their bytes land in `unattributed`, which only `uv cache prune` can reclaim. Wheels from an alternate index *are* attributed, because the index layout still puts the package name in the path.
 - **An archive referenced by two packages is charged to neither.** `uv cache clean <pkg>` only frees it once every referrer is gone, so attributing it to one of them would promise bytes uvcw cannot deliver.
-- **Managed Python interpreters (`python-v0`) and the vulnerability database (`osv-v0`) are never evicted.** They count toward the total and are reported separately as `protected`.
+- **Managed Python interpreters (`python-v*`) and the vulnerability database (`osv-v*`) are never evicted.** They count toward the total and are reported separately as `protected`.
 - **Recency ignores the simple-index bucket.** `uv lock` revalidates `simple-*` metadata for every package it resolves, so those files are freshly written even for a package nobody has installed in months. Their bytes count toward a package's size; their timestamps do not move its clock.
 - **LRU degrades to write order where access times are not tracked.** Windows disables NTFS last-access updates by default and Linux mounts are commonly `noatime`; `uvcw doctor` and `uvcw gc` both say so when it applies. `last_used` is `max(atime, mtime)`, so it degrades to first-write rather than to nonsense.
 - **Strict LRU can evict a lot to reach a little.** Eviction is oldest-first by design, so if the one package standing between you and the budget is also the newest, everything older goes first. The header says how many of your packages that is, and `--dry-run` shows the list before anything happens.
@@ -250,7 +290,7 @@ $ git clone https://github.com/Booyaka101/uv-cache-warden
 $ cd uv-cache-warden
 $ python -m pip install -e ".[dev]"
 $ python -m pytest -q                 # unit and Action-output tests, no network
-$ python -m pytest -q -m integration  # uv 0.13.1 on PATH and PyPI access
+$ python -m pytest -q -m integration  # uv 0.13.13 on PATH and PyPI access
 $ python -m build
 $ python -m twine check dist/*
 ```

@@ -259,3 +259,140 @@ def test_invalid_timeout_is_a_clear_error_before_uv(cache, monkeypatch, capsys, 
         args += ["--max-size", "1"]
     assert cli.main(args) == cli.EXIT_ERROR
     assert "Timeout" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--bogus-flag"],
+        ["report", "--top", "0"],
+        ["gc", "--unknown"],
+    ],
+)
+def test_bad_cli_arguments_exit_one_not_two(argv):
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == cli.EXIT_ERROR
+
+
+def test_keep_cli_comma_separated_and_glob(cache, capsys, monkeypatch):
+    cache.add_package("rich", size=200_000)
+    cache.add_package("nvidia-cublas", size=200_000)
+    cache.add_package("torch", size=200_000)
+    _fake_uv_factory(cache.root, monkeypatch)
+
+    code = cli.main(
+        [
+            "gc",
+            "--max-size",
+            "1000",
+            "--keep",
+            "rich, nvidia-*",
+            "--dry-run",
+            "--cache-dir",
+            str(cache.root),
+        ]
+    )
+    assert code == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "torch" in out
+    assert "nvidia-cublas" not in out
+
+
+def test_report_buckets_flag_renders_bucket_table(cache, capsys, monkeypatch):
+    cache.add_package("rich", size=20_000)
+    _fake_uv_factory(cache.root, monkeypatch)
+    code = cli.main(["report", "--buckets", "--cache-dir", str(cache.root)])
+    assert code == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "BUCKET" in out
+    assert "ROLE" in out
+    assert "packages" in out
+
+
+def test_json_file_missing_parent_fails_before_gc_mutates(cache, tmp_path, monkeypatch, capsys):
+    from conftest import FakeUv
+
+    cache.add_package("rich", size=200_000)
+    uv = FakeUv(cache.root, size=200_000)
+    monkeypatch.setattr(cli.Uv, "discover", lambda *args, **kwargs: uv)
+
+    missing_target = tmp_path / "no-such-dir" / "out.json"
+    code = cli.main(
+        [
+            "gc",
+            "--max-size",
+            "1",
+            "--json-file",
+            str(missing_target),
+            "--cache-dir",
+            str(cache.root),
+        ]
+    )
+    assert code == cli.EXIT_ERROR
+    assert uv.mutating_calls == []
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_gc_does_not_call_uv_cache_size_before_gc_run(cache, monkeypatch):
+    from conftest import FakeUv
+
+    cache.add_package("rich", size=200_000)
+    uv = FakeUv(cache.root, size=200_000)
+    monkeypatch.setattr(cli.Uv, "discover", lambda *args, **kwargs: uv)
+
+    code = cli.main(
+        ["gc", "--max-size", "1000", "--dry-run", "--cache-dir", str(cache.root)]
+    )
+    assert code == cli.EXIT_OK
+    assert uv.calls.count(["cache", "size"]) == 1
+
+
+def test_invalid_uvcw_timeout_raises_value_error(monkeypatch):
+    monkeypatch.setenv("UVCW_TIMEOUT", "soonish")
+    args = cli.build_parser().parse_args(["report"])
+    with pytest.raises(ValueError, match="UVCW_TIMEOUT"):
+        cli._timeout(args)
+
+
+def test_top_level_help_has_quickstart_and_no_em_dash(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "uvcw doctor" in out
+    assert "uvcw report" in out
+    assert "uvcw gc --max-size 10GB --dry-run" in out
+    assert "\u2014" not in out
+
+
+def test_gc_text_vs_json_header_emission(cache, capsys, monkeypatch):
+    cache.add_package("rich", size=200_000)
+    _fake_uv_factory(cache.root, monkeypatch)
+
+    assert (
+        cli.main(["gc", "--max-size", "1000", "--dry-run", "--cache-dir", str(cache.root)])
+        == cli.EXIT_OK
+    )
+    text_out = capsys.readouterr().out
+    assert text_out.count("currently") == 1
+    assert text_out.splitlines()[0].startswith("cache ")
+
+    assert (
+        cli.main(["gc", "--max-size", "1000", "--dry-run", "--json", "--cache-dir", str(cache.root)])
+        == cli.EXIT_OK
+    )
+    json_out = capsys.readouterr().out
+    payload = json.loads(json_out)
+    assert payload["schema_version"] == 1
+
+
+def test_json_file_existing_writable_skips_temporary_file(tmp_path, monkeypatch):
+    target = tmp_path / "existing.json"
+    target.write_text("{}", encoding="utf-8")
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("TemporaryFile should not be called for existing writable target")
+
+    monkeypatch.setattr(cli.tempfile, "TemporaryFile", forbid)
+    cli._validate_json_file(str(target))

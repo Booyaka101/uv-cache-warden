@@ -19,11 +19,15 @@ from .discovery import (
     bucket_prefix,
 )
 from .sizing import Counter, Usage, format_age, format_size, walk
-from .style import LEFT, RIGHT, Style, share, table
+from .style import LEFT, RIGHT, Style, finish_progress, share, table
 from .uvcmd import Uv, UvFailed
 
 ROOT_BUCKET = "(root)"
 """Where loose entries such as CACHEDIR.TAG land in the per-bucket inventory."""
+
+PACKAGE_BUCKETS = frozenset({"archive", "wheels", "sdists", "simple"})
+PRUNEABLE_BUCKETS = frozenset({"environments", "builds"})
+CAS_BUCKETS = frozenset({"files"})
 
 SORT_SIZE = "size"
 SORT_AGE = "age"
@@ -62,6 +66,8 @@ class Scan:
     uv_consulted: bool = False
     uv_cache_size: Optional[int] = None
     uv_version: Optional[str] = None
+    stat_errors: int = 0
+    pruneable_bytes: int = 0
 
     @property
     def atime_reliable(self) -> bool:
@@ -98,22 +104,48 @@ def scan(
     layout: CacheLayout,
     uv: Optional[Uv] = None,
     progress: Optional[Callable[[int], None]] = None,
+    uv_total: Optional[int] = None,
+    uv_total_checked: bool = False,
 ) -> Scan:
     """Walk the whole cache root once and attribute every byte."""
-    attribution = attribute.build(layout)
+    if progress is None:
+        on_entry: Optional[Callable[[], None]] = None
+    elif callable(getattr(progress, "tick", None)):
+        on_entry = progress.tick  # type: ignore[union-attr]
+    else:
+        seen = 0
+
+        def _tick() -> None:
+            nonlocal seen
+            seen += 1
+            if seen % 2000 == 0:
+                progress(seen)
+
+        on_entry = _tick
+
+    attribution = attribute.build(layout, on_entry=on_entry, record_links=False)
     result = Scan(layout=layout, attribution=attribution)
     counter = result.counter
 
     archive_usage: Dict[str, Usage] = {}
-    seen = 0
 
-    for _path, parts, st, is_dir in walk(layout.root):
-        seen += 1
-        if progress is not None and seen % 2000 == 0:
-            progress(seen)
-        prefix = bucket_prefix(parts[0]) if parts else None
-        bucket = prefix if prefix in layout.bucket_names else None
-        target = result.buckets.setdefault(bucket or ROOT_BUCKET, Usage())
+    for _path, parts, st, is_dir in walk(layout.root, on_error=counter.record_error):
+        if on_entry is not None:
+            on_entry()
+        top_dir = parts[0] if parts else None
+        prefix = bucket_prefix(top_dir) if top_dir else None
+        bucket = (
+            prefix
+            if prefix is not None and layout.bucket_names.get(prefix) == top_dir
+            else None
+        )
+        if bucket is not None:
+            bucket_key = bucket
+        elif top_dir is not None and (top_dir in layout.obsolete_buckets or top_dir in layout.unknown):
+            bucket_key = top_dir
+        else:
+            bucket_key = ROOT_BUCKET
+        target = result.buckets.setdefault(bucket_key, Usage())
         entry_usage = Usage()
         counter.add(entry_usage, st, is_dir)
         target.merge(entry_usage)
@@ -159,12 +191,27 @@ def scan(
             if owned is not None:
                 owned.archives += 1
 
+    result.stat_errors = counter.stat_errors
+    result.pruneable_bytes = (
+        sum(result.buckets[name].disk_bytes for name in PRUNEABLE_BUCKETS if name in result.buckets)
+        + sum(
+            result.buckets[name].disk_bytes
+            for name in layout.obsolete_buckets
+            if name in result.buckets
+        )
+        + result.unreferenced_bytes
+    )
+
+    finish_progress(progress)
     if uv is not None:
         result.uv_consulted = True
-        try:
-            result.uv_cache_size = uv.cache_size()
-        except UvFailed:
-            result.uv_cache_size = None
+        if uv_total_checked or uv_total is not None:
+            result.uv_cache_size = uv_total
+        else:
+            try:
+                result.uv_cache_size = uv.cache_size()
+            except UvFailed:
+                result.uv_cache_size = None
         try:
             result.uv_version = uv.version()
         except UvFailed:
@@ -178,6 +225,7 @@ def to_json(result: Scan, top: Optional[int] = None, sort: str = SORT_SIZE) -> d
     if top is not None:
         packages = packages[:top]
     return {
+        "schema_version": 1,
         "cache_dir": str(result.layout.root),
         "cache_dir_source": result.layout.source,
         "scanned_at": result.scanned_at,
@@ -205,8 +253,10 @@ def to_json(result: Scan, top: Optional[int] = None, sort: str = SORT_SIZE) -> d
         "protected": _usage_json(result.protected),
         "unreferenced_archives": result.unreferenced_archives,
         "unreferenced_bytes": result.unreferenced_bytes,
+        "pruneable_bytes": result.pruneable_bytes,
         "shared_archives": result.shared_archives,
         "unresolved_links": result.attribution.unresolved_links,
+        "stat_errors": result.stat_errors,
         "total": _usage_json(result.total),
     }
 
@@ -232,11 +282,26 @@ wall of unlabelled numbers. Piped or JSON output is never truncated.
 """
 
 
+def _bucket_role(name: str, layout: CacheLayout) -> str:
+    if name in PACKAGE_BUCKETS:
+        return "packages"
+    if name in PRUNEABLE_BUCKETS:
+        return "pruneable"
+    if name in PROTECTED_PREFIXES:
+        return "protected"
+    if name in CAS_BUCKETS:
+        return "cas"
+    if name in layout.obsolete_buckets:
+        return "obsolete"
+    return "other"
+
+
 def render(
     result: Scan,
     top: Optional[int] = None,
     sort: str = SORT_SIZE,
     style: Optional[Style] = None,
+    show_buckets: bool = False,
 ) -> str:
     style = style if style is not None else Style()
     packages = result.sorted_packages(sort)
@@ -288,6 +353,22 @@ def render(
     row_styles.append(("bold",))
 
     lines = [table(rows, aligns, styles=row_styles, style=style)]
+    if show_buckets and result.buckets:
+        lines.append("")
+        bucket_rows: List[Sequence[str]] = [("BUCKET", "SIZE", "SHARE", "ROLE")]
+        bucket_styles: List[Optional[Sequence[str]]] = [("bold",)]
+        for name, usage in sorted(
+            result.buckets.items(), key=lambda kv: (-kv[1].disk_bytes, kv[0])
+        ):
+            display = result.layout.bucket_names.get(name, name)
+            role = _bucket_role(name, result.layout)
+            bucket_rows.append(
+                (display, format_size(usage.disk_bytes), share(usage.disk_bytes, total), role)
+            )
+            bucket_styles.append(("dim",) if role in ("obsolete", "other") else None)
+        lines.append(
+            table(bucket_rows, (LEFT, RIGHT, RIGHT, LEFT), styles=bucket_styles, style=style)
+        )
     notes = _footnotes(result)
     if notes:
         lines.append("")
@@ -300,8 +381,9 @@ def _footnotes(result: Scan) -> List[str]:
     reclaim = result.total.reclaim_bytes
     if abs(reclaim - result.total.disk_bytes) > result.total.disk_bytes * 0.01:
         notes.append(
-            "Clearing the whole cache would free {} by uv's own accounting; the {} above is "
-            "what `uv cache size` reports.".format(
+            "Clearing the whole cache would free {} by uv's own accounting (hardlinked files "
+            "shared with existing .venv directories remain on disk); the {} above is what "
+            "`uv cache size` reports.".format(
                 format_size(reclaim), format_size(result.total.disk_bytes)
             )
         )
@@ -312,12 +394,36 @@ def _footnotes(result: Scan) -> List[str]:
                 format_size(result.total.shared_bytes), format_size(result.total.physical_bytes)
             )
         )
-    if result.unreferenced_archives:
+    pruneable_sources = [
+        result.layout.bucket_names.get(name, name)
+        for name in sorted(PRUNEABLE_BUCKETS)
+        if name in result.buckets and result.buckets[name].disk_bytes > 0
+    ] + [
+        name
+        for name in result.layout.obsolete_buckets
+        if name in result.buckets and result.buckets[name].disk_bytes > 0
+    ]
+    if result.pruneable_bytes > 0 and pruneable_sources:
+        if result.unreferenced_archives:
+            pruneable_sources.append(
+                "{} unreferenced archive(s)".format(result.unreferenced_archives)
+            )
+        notes.append(
+            "{} in pruneable targets ({}) can be reclaimed by `uv cache prune`.".format(
+                format_size(result.pruneable_bytes), ", ".join(pruneable_sources)
+            )
+        )
+    elif result.unreferenced_archives:
         notes.append(
             "{} unreferenced archive(s) holding {} can only be reclaimed by `uv cache "
             "prune`.".format(
                 result.unreferenced_archives, format_size(result.unreferenced_bytes)
             )
+        )
+    if result.stat_errors:
+        notes.append(
+            "{} path(s) could not be read or stat'd during scan (permissions or path length); "
+            "totals may be lower than actual disk usage.".format(result.stat_errors)
         )
     if result.shared_archives:
         notes.append(

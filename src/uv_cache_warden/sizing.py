@@ -27,7 +27,7 @@ import stat
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Container, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Container, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 POSIX = os.name != "nt" and hasattr(os.stat_result, "st_blocks")
 
@@ -185,6 +185,10 @@ class Counter:
     seen_inodes: Set[Tuple[int, int]] = field(default_factory=set)
     atime_equal_mtime: int = 0
     atime_samples: int = 0
+    stat_errors: int = 0
+
+    def record_error(self) -> None:
+        self.stat_errors += 1
 
     def add(self, usage: Usage, st: os.stat_result, is_dir: bool) -> None:
         unit = _disk_unit(st, is_dir)
@@ -199,10 +203,12 @@ class Counter:
         # Only a regular file's atime means a user read it. Listing a directory or reading a
         # symlink bumps its atime under relatime, and this scan does both to every entry, so for
         # anything else the atime would record our own visit.
-        usage.touch(last_used_of(st) if stat.S_ISREG(st.st_mode) else st.st_mtime)
-        self.atime_samples += 1
-        if int(st.st_atime) == int(st.st_mtime):
-            self.atime_equal_mtime += 1
+        is_reg = stat.S_ISREG(st.st_mode)
+        usage.touch(last_used_of(st) if is_reg else st.st_mtime)
+        if is_reg:
+            self.atime_samples += 1
+            if _atime_equals_mtime(st):
+                self.atime_equal_mtime += 1
 
         hardlinked = st.st_nlink > 1
         if hardlinked:
@@ -226,6 +232,14 @@ class Counter:
         if self.atime_samples < 20:
             return False
         return self.atime_equal_mtime >= self.atime_samples * 0.99
+
+
+def _atime_equals_mtime(st: os.stat_result) -> bool:
+    atime_ns = getattr(st, "st_atime_ns", None)
+    mtime_ns = getattr(st, "st_mtime_ns", None)
+    if atime_ns is not None and mtime_ns is not None:
+        return atime_ns == mtime_ns
+    return st.st_atime == st.st_mtime
 
 
 def _disk_unit(st: os.stat_result, is_dir: bool) -> int:
@@ -266,79 +280,165 @@ def last_used_of(st: os.stat_result) -> float:
     return max(st.st_atime, st.st_mtime)
 
 
-def stat_entry(entry: "os.DirEntry[str]") -> Optional[os.stat_result]:
-    """Stat without following links, forcing a real stat where DirEntry would not give inodes.
+@dataclass
+class WalkResult:
+    """Iterator returned by `walk()` that also tracks `stat_errors`."""
 
-    On Windows `os.DirEntry.stat()` returns st_ino, st_dev and st_nlink as zero, which would
-    silently disable hardlink dedupe on exactly the platform where uv's content-addressed cache
-    makes it matter most.
+    stat_errors: int = 0
+    _iterator: Optional[Iterator[Tuple[str, Tuple[str, ...], os.stat_result, bool]]] = field(
+        default=None, repr=False, compare=False
+    )
+
+    def __iter__(self) -> Iterator[Tuple[str, Tuple[str, ...], os.stat_result, bool]]:
+        return self
+
+    def __next__(self) -> Tuple[str, Tuple[str, ...], os.stat_result, bool]:
+        if self._iterator is None:
+            raise StopIteration
+        return next(self._iterator)
+
+    def record_error(self) -> None:
+        self.stat_errors += 1
+
+
+def stat_entry(
+    entry: "os.DirEntry[str]",
+    cached_stat: Optional[os.stat_result] = None,
+    *,
+    on_error: Optional[Callable[[], None]] = None,
+) -> Optional[os.stat_result]:
+    """Stat without following links, forcing a real stat where DirEntry lacks fields.
+
+    On Windows `os.DirEntry.stat()` reads ``WIN32_FIND_DATA``, which returns zero for
+    ``st_ino``, ``st_dev``, ``st_nlink``, and NTFS directory ``st_size``. Reusing it for
+    directories undercounts ``disk_bytes`` relative to ``uv cache size`` (``diskus``), so on
+    Windows only symlinks/reparse points reuse ``cached_stat``.
     """
     try:
+        st = cached_stat if cached_stat is not None else entry.stat(follow_symlinks=False)
         if POSIX:
-            return entry.stat(follow_symlinks=False)
-        if entry.is_symlink():
-            return entry.stat(follow_symlinks=False)
+            return st
+        if is_reparse(st):
+            return st
         return os.stat(entry.path, follow_symlinks=False)
     except OSError:
+        if on_error is not None:
+            on_error()
         return None
 
 
-def scandir_tree(
-    root: Path, prune: Container[str] = frozenset()
-) -> Iterator[Tuple["os.DirEntry[str]", Tuple[str, ...]]]:
-    """Yield (entry, parts-relative-to-root) for everything under `root`, depth first.
-
-    Links are yielded as entries in their own right and never descended into, so an escaping
-    symlink or junction cannot take a walk outside the cache. `prune` names directories not to
-    descend, which is how the attribution pass skips the unpacked `src` trees it has no use for.
-    """
+def _scandir_with_stat(
+    root: Path,
+    prune: Union[Container[str], Callable[[Sequence[str]], bool]] = frozenset(),
+    *,
+    need_stat: bool = True,
+    on_error: Optional[Callable[[], None]] = None,
+) -> Iterator[Tuple["os.DirEntry[str]", Tuple[str, ...], Optional[os.stat_result]]]:
+    """Depth-first scandir walk optionally yielding `entry.stat(follow_symlinks=False)`."""
     stack: List[Tuple[str, Tuple[str, ...]]] = [(str(root), ())]
+    prune_fn = prune if callable(prune) else None
     while stack:
         current, prefix = stack.pop()
         try:
             entries = list(os.scandir(current))
         except OSError:
+            if on_error is not None:
+                on_error()
             continue
         for entry in entries:
             parts = prefix + (entry.name,)
-            yield entry, parts
-            if entry.name in prune:
-                continue
-            try:
-                # `entry.stat` is free on Windows and cached on POSIX; it is only the inode
-                # fields that cost an extra call, and the descend decision does not need them.
-                if entry.is_dir(follow_symlinks=False) and not is_reparse(
-                    entry.stat(follow_symlinks=False)
-                ):
+            pruned = prune_fn(parts) if prune_fn is not None else entry.name in prune
+            st: Optional[os.stat_result] = None
+            if need_stat:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    if on_error is not None:
+                        on_error()
+                    st = None
+                yield entry, parts, st
+                if pruned or st is None:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and not is_reparse(st):
                     stack.append((entry.path, parts))
-            except OSError:
-                continue
+            else:
+                yield entry, parts, None
+                if pruned:
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False) and not is_reparse(
+                        entry.stat(follow_symlinks=False)
+                    ):
+                        stack.append((entry.path, parts))
+                except OSError:
+                    if on_error is not None:
+                        on_error()
+                    continue
 
 
-def walk(root: Path) -> Iterator[Tuple[str, Tuple[str, ...], os.stat_result, bool]]:
+def scandir_tree(
+    root: Path,
+    prune: Union[Container[str], Callable[[Sequence[str]], bool]] = frozenset(),
+    *,
+    on_error: Optional[Callable[[], None]] = None,
+) -> Iterator[Tuple["os.DirEntry[str]", Tuple[str, ...]]]:
+    """Yield (entry, parts-relative-to-root) for everything under `root`, depth first.
+
+    Links are yielded as entries in their own right and never descended into, so an escaping
+    symlink or junction cannot take a walk outside the cache. `prune` names directories (or a
+    predicate on `parts`) not to descend, which is how the attribution pass skips unpacked `src`
+    trees it has no use for.
+    """
+    for entry, parts, _st in _scandir_with_stat(
+        root, prune=prune, need_stat=False, on_error=on_error
+    ):
+        yield entry, parts
+
+
+def walk(
+    root: Path,
+    *,
+    on_error: Optional[Callable[[], None]] = None,
+) -> WalkResult:
     """Yield (path, parts-relative-to-root, stat, is_dir) for `root` and everything under it.
 
     `root` itself comes first, with empty `parts`. diskus counts the path it is given, so
     omitting it puts us under `uv cache size` by the size of the cache directory's own index,
     which on NTFS is zero until the directory grows and then jumps to 4 KiB or more.
     """
-    try:
-        root_st = os.stat(str(root), follow_symlinks=False)
-    except OSError:
-        return
-    yield str(root), (), root_st, stat.S_ISDIR(root_st.st_mode) and not is_reparse(root_st)
+    result = WalkResult()
 
-    for entry, parts in scandir_tree(root):
-        st = stat_entry(entry)
-        if st is None:
-            continue
-        yield entry.path, parts, st, stat.S_ISDIR(st.st_mode) and not is_reparse(st)
+    def _record() -> None:
+        result.record_error()
+        if on_error is not None:
+            on_error()
+
+    def _iterate() -> Iterator[Tuple[str, Tuple[str, ...], os.stat_result, bool]]:
+        try:
+            root_st = os.stat(str(root), follow_symlinks=False)
+        except OSError:
+            _record()
+            return
+        yield str(root), (), root_st, stat.S_ISDIR(root_st.st_mode) and not is_reparse(root_st)
+
+        for entry, parts, cached_st in _scandir_with_stat(
+            root, need_stat=True, on_error=_record
+        ):
+            if cached_st is None:
+                continue
+            st = stat_entry(entry, cached_st, on_error=_record)
+            if st is None:
+                continue
+            yield entry.path, parts, st, stat.S_ISDIR(st.st_mode) and not is_reparse(st)
+
+    result._iterator = _iterate()
+    return result
 
 
 def measure_tree(root: Path, counter: Optional[Counter] = None) -> Usage:
     """Total one subtree, `root` included."""
     counter = counter if counter is not None else Counter()
     usage = Usage()
-    for _path, _parts, st, is_dir in walk(root):
+    for _path, _parts, st, is_dir in walk(root, on_error=counter.record_error):
         counter.add(usage, st, is_dir)
     return usage

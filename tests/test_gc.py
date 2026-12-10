@@ -431,13 +431,21 @@ def test_fatal_uv_errors_stop_all_subsequent_mutations(cache, error, point):
         method = {"scan_size": "cache_size", "scan_version": "version", "initial_prune": "cache_prune", "clean": "cache_clean"}[point]
         setattr(uv, method, fail)
     else:
+        original_version = uv.version
+
+        def version():
+            if point == "refresh" and ["--version"] in uv.calls:
+                raise error
+            return original_version()
+
+        uv.version = version
+
         def size():
             prunes = sum(call == ["cache", "prune"] for call in uv.mutating_calls)
             cleans = any(call[:2] == ["cache", "clean"] for call in uv.mutating_calls)
             if ((point == "after_prune" and prunes) or
                     (point == "after_final_prune" and prunes == 2) or
-                    (point == "after_clean" and cleans) or
-                    (point == "refresh" and len([c for c in uv.calls if c == ["cache", "size"]]) == 2)):
+                    (point == "after_clean" and cleans)):
                 raise error
             return original_size()
         uv.cache_size = size
@@ -477,19 +485,176 @@ def test_unknown_timestamp_is_protected_by_min_age(cache):
     assert any(s.name == "cold" and s.reason == gc.SKIP_MIN_AGE for s in step.skipped)
 
 
-def test_nonreclaiming_cleans_are_bounded_by_max_rounds(cache, monkeypatch):
+def test_nonreclaiming_cleans_stop_immediately_on_zero_progress(cache, monkeypatch):
     layout = build_three(cache)
     scan = report.scan(layout)
     size = scan.total.disk_bytes
     for package in scan.packages.values():
         package.usage.disk_bytes = size // 2
-    # Every round projects success after one clean, but the measured total never falls.
     monkeypatch.setattr(report, "scan", lambda *args, **kwargs: scan)
     uv = FakeUv(cache.root, size=size)
     monkeypatch.setattr(uv, "cache_clean", lambda name: (uv._record("cache", "clean", name) or UvResult([], 0, "", "")))
     result = gc.run(layout, uv, budget=size // 2 + 1)
-    assert result.rounds == gc.MAX_ROUNDS
+    assert result.rounds == 1
     names = [call[2] for call in uv.mutating_calls if call[:2] == ["cache", "clean"]]
-    assert len(names) == len(set(names))
-    assert names == ["cold", "warm", "hot"]
+    assert names == ["cold"]
     assert result.over_budget
+
+
+def test_partial_reclaiming_cleans_are_bounded_by_max_rounds(cache, monkeypatch):
+    now = time.time()
+    for index in range(12):
+        cache.add_package("pkg{:02d}".format(index), size=10_000, mtime=now - (20 - index) * DAY)
+    layout = cache.layout()
+    scan = report.scan(layout)
+    total = [scan.total.disk_bytes]
+    for package in scan.packages.values():
+        package.usage.disk_bytes = total[0]
+    monkeypatch.setattr(report, "scan", lambda *args, **kwargs: scan)
+
+    def clean(name):
+        uv._record("cache", "clean", name)
+        total[0] -= 100
+        return UvResult([], 0, "", "")
+
+    uv = FakeUv(cache.root, size=lambda: total[0])
+    uv.cache_clean = clean
+    result = gc.run(layout, uv, budget=1)
+    assert gc.MAX_ROUNDS == 10
+    assert result.rounds == gc.MAX_ROUNDS
+    assert result.succeeded == gc.MAX_ROUNDS
+    assert result.over_budget
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("torch", "torch"),
+        ("ZOPE_INTERFACE", "zope-interface"),
+        ("zope.interface", "zope-interface"),
+        ("nvidia_*", "nvidia-*"),
+        ("nvidia.*", "nvidia-*"),
+        ("torch[._-]*", "torch[._-]*"),
+        ("Pkg[A-Z]__Name", "pkg[a-z]-name"),
+        ("foo[unclosed_bar", "foo[unclosed-bar"),
+    ],
+)
+def test_normalize_keep_pattern(raw, expected):
+    assert gc.normalize_keep_pattern(raw) == expected
+
+
+def test_keep_supports_glob_patterns(cache):
+    now = time.time()
+    cache.add_package("nvidia-cublas", size=200_000, mtime=now - 20 * DAY)
+    cache.add_package("nvidia-cudnn", size=200_000, mtime=now - 15 * DAY)
+    cache.add_package("torch", size=200_000, mtime=now - 10 * DAY)
+    cache.add_package("other", size=200_000, mtime=now - 5 * DAY)
+    layout = cache.layout()
+    uv = FakeUv(cache.root, size=lambda: measured(layout))
+
+    result = gc.run(layout, uv, budget=1, keep=["nvidia_*", "t?rch"], prune=False)
+    assert [e.name for e in result.evicted] == ["other"]
+    kept = {s.name for s in result.skipped if s.reason == gc.SKIP_KEEP}
+    assert kept == {"nvidia-cublas", "nvidia-cudnn", "torch"}
+
+
+def test_on_header_emits_before_mutating_uv_commands(cache):
+    layout = build_three(cache)
+    events = []
+    uv = FakeUv(cache.root, size=lambda: measured(layout))
+    orig_prune = uv.cache_prune
+    orig_clean = uv.cache_clean
+
+    def tracked_prune(*args, **kwargs):
+        events.append("prune")
+        return orig_prune(*args, **kwargs)
+
+    def tracked_clean(*args, **kwargs):
+        events.append("clean")
+        return orig_clean(*args, **kwargs)
+
+    uv.cache_prune = tracked_prune
+    uv.cache_clean = tracked_clean
+
+    headers = []
+    result = gc.run(
+        layout,
+        uv,
+        budget=measured(layout) - 350_000,
+        on_header=lambda text: (events.append("header"), headers.append(text)),
+    )
+    assert events[0] == "header"
+    assert "prune" in events
+    assert "clean" in events
+    assert "budget" in headers[0]
+    body_only = gc.render(result, include_header=False)
+    full = gc.render(result)
+    assert not body_only.startswith("cache ")
+    assert full.startswith(headers[0])
+
+
+def test_redundant_uv_cache_size_calls_eliminated(cache):
+    layout = build_three(cache)
+    uv = FakeUv(cache.root, size=lambda: measured(layout))
+    before = measured(layout)
+    gc.run(layout, uv, budget=before - 350_000)
+    # 1 initial scan + 1 post-initial-prune + 1 post-clean + 1 post-final-prune = 4 (no refresh duplicates).
+    size_calls = [c for c in uv.calls if c == ["cache", "size"]]
+    assert len(size_calls) == 4
+
+
+def test_min_free_zero_cache_shortfall_is_over_budget(cache, monkeypatch):
+    (cache.root / "wheels-v6").mkdir(parents=True, exist_ok=True)
+    layout = cache.layout()
+
+    class Usage:
+        free = 1_000
+
+    monkeypatch.setattr(gc.shutil, "disk_usage", lambda path: Usage())
+    uv = FakeUv(cache.root, size=0)
+    result = gc.run(layout, uv, max_size=None, min_free=10_000, prune=False)
+
+    assert result.size_before == 0
+    assert result.budget == 0
+    assert result.over_budget is True
+    text = gc.render(result)
+    assert "Already under budget" not in text
+    assert "cache is empty (0 B)" in text
+    assert "--min-free" in text
+
+
+def test_to_json_uses_final_scan_and_includes_schema_version_and_pruneable(cache):
+    build_three(cache)
+    write_file(cache.root / "builds-v0" / "b" / "obj", 40_000)
+    layout = cache.layout()
+    uv = FakeUv(cache.root, size=lambda: measured(layout))
+    result = gc.run(layout, uv, budget=1, dry_run=True)
+
+    payload = gc.to_json(result)
+    assert payload["schema_version"] == 1
+    assert payload["pruneable_bytes"] >= 40_000
+    assert "can be reclaimed by `uv cache prune`" in gc.render(result)
+
+    # Simulate two plans where the second scan has different unattributed/protected values.
+    second_plan = gc.Plan(
+        budget=1, size_before=100, projected=50, unattributed_bytes=123, protected_bytes=456, pruneable_bytes=789
+    )
+    result.plans.append(second_plan)
+    payload2 = gc.to_json(result)
+    assert payload2["unattributed_bytes"] == 123
+    assert payload2["protected_bytes"] == 456
+    assert payload2["pruneable_bytes"] == 789
+
+
+def test_cachedir_tag_error_renders_doctor_hint(cache):
+    layout = build_three(cache)
+    uv = FakeUv(
+        cache.root,
+        size=lambda: measured(layout),
+        prune_effect=lambda: UvResult([], 2, "", "error: Missing CACHEDIR.TAG in cache directory"),
+    )
+    result = gc.run(layout, uv, budget=1)
+    text = gc.render(result)
+    assert "uv >= 0.14" in text
+    assert "CACHEDIR.TAG" in text
+    assert "uvcw doctor" in text

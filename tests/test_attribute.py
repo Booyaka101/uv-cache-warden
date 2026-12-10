@@ -146,3 +146,37 @@ def test_stale_links_are_not_attributed(cache):
 
     assert result.archive_owners["arch-rich"] == {"rich"}
     assert len(result.links) == 1
+
+
+def test_package_literally_named_src_is_not_pruned(cache):
+    cache.add_package("src", version="0.0.7", archive_id="arch-src")
+    # Also verify index/<hash>/src/... works and nested sdist .../ver/src/ is still pruned.
+    (cache.root / "archive-v0" / "arch-idx-src").mkdir(parents=True)
+    link_to_archive(
+        cache.root / "wheels-v6" / "index" / "deadbeef" / "src" / "1.0.0-py3-none-any",
+        "arch-idx-src",
+    )
+    sdist_src = cache.root / "sdists-v9" / "pypi" / "src" / "0.0.7" / "src" / "inside.txt"
+    sdist_src.parent.mkdir(parents=True, exist_ok=True)
+    sdist_src.write_text("archive-v0/arch-should-be-pruned")
+
+    result = attribute.build(cache.layout())
+    assert result.sole_owner("arch-src") == "src"
+    assert result.sole_owner("arch-idx-src") == "src"
+    assert result.package_versions["src"] == {"0.0.7", "1.0.0"}
+    assert "arch-should-be-pruned" not in result.archive_owners
+    assert result.unresolved_links == 0
+
+
+def test_build_record_links_false_and_on_entry(cache):
+    cache.add_package("rich", archive_id="arch-rich", version="13.7.1")
+    cache.add_package("torch", archive_id="arch-torch", version="2.4.0")
+    ticks = []
+
+    result = attribute.build(cache.layout(), on_entry=lambda: ticks.append(1), record_links=False)
+    assert ticks
+    assert result.links == []
+    assert result.sole_owner("arch-rich") == "rich"
+    assert result.sole_owner("arch-torch") == "torch"
+    assert result.package_versions["rich"] == {"13.7.1"}
+    assert result.package_versions["torch"] == {"2.4.0"}
