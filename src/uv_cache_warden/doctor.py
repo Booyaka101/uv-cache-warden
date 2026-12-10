@@ -7,14 +7,21 @@ the real machine rather than assumed.
 
 import os
 import platform
+import re
 import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 from . import __version__, report as report_mod
-from .discovery import PROTECTED_PREFIXES, DiscoveryError, discover_cache_dir, load_layout
+from .discovery import (
+    PROTECTED_PREFIXES,
+    DiscoveryError,
+    check_cachedir_tag,
+    discover_cache_dir,
+    load_layout,
+)
 from .sizing import POSIX, format_size
 from .style import Style, labelled
 from .uvcmd import DEFAULT_TIMEOUT, Uv, UvError
@@ -48,10 +55,15 @@ class Diagnosis:
 
     def as_json(self) -> dict:
         return {
+            "schema_version": 1,
             "uvcw_version": __version__,
             "healthy": not self.failed,
             "checks": [check.as_json() for check in self.checks],
         }
+
+
+def to_json(diagnosis: Diagnosis) -> dict:
+    return diagnosis.as_json()
 
 
 def atime_policy(path: Path) -> Optional[str]:
@@ -62,23 +74,32 @@ def atime_policy(path: Path) -> Optional[str]:
     rather than inferring from timestamps.
     """
     if os.name == "nt":
-        try:
-            import winreg
+        return _windows_atime_policy()
+    return _proc_mounts_atime_policy(path)
 
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\FileSystem",
-            ) as key:
-                value, _ = winreg.QueryValueEx(key, "NtfsDisableLastAccessUpdate")
-        except (ImportError, OSError):
-            return None
-        # Bit 0 set means updates are disabled; bit 1 means the value is system-managed.
-        return "NtfsDisableLastAccessUpdate={} (updates {})".format(
-            value, "disabled" if int(value) & 1 else "enabled"
-        )
 
+def _windows_atime_policy() -> Optional[str]:
     try:
-        with open("/proc/self/mounts", "r") as handle:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "NtfsDisableLastAccessUpdate")
+    except (ImportError, OSError):
+        return None
+    # Bit 0 set means updates are disabled; bit 1 means the value is system-managed.
+    return "NtfsDisableLastAccessUpdate={} (updates {})".format(
+        value, "disabled" if int(value) & 1 else "enabled"
+    )
+
+
+def _proc_mounts_atime_policy(
+    path: Path, mounts_path: str = "/proc/self/mounts"
+) -> Optional[str]:
+    try:
+        with open(mounts_path, "r") as handle:
             mounts = [line.split() for line in handle]
     except OSError:
         return None
@@ -86,16 +107,32 @@ def atime_policy(path: Path) -> Optional[str]:
     for fields in mounts:
         if len(fields) < 4:
             continue
-        point = fields[1]
+        point = _unescape_mount(fields[1])
         if _under(path, point):
             if best is None or len(point) > len(best[1]):
-                best = (fields[0], point, fields[3])
+                best = (_unescape_mount(fields[0]), point, fields[3])
     if best is None:
         return None
     options = [opt for opt in best[2].split(",") if opt in ("noatime", "relatime", "strictatime")]
     return "{} mounted at {} with {}".format(
         best[0], best[1], ",".join(options) if options else "default atime options"
     )
+
+
+_MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mount(text: str) -> str:
+    return _MOUNT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), text)
+
+
+def _parse_uv_version(raw: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not raw:
+        return None
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", raw)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
 def _under(path: Path, mount_point: str) -> bool:
@@ -123,9 +160,11 @@ def diagnose(
     )
 
     uv: Optional[Uv] = None
+    uv_version_str: Optional[str] = None
     try:
         uv = Uv.discover(uv_path, echo=False, timeout=timeout)
-        result.add("uv", OK, "{} at {}".format(uv.version(), uv.executable), path=uv.executable)
+        uv_version_str = uv.version()
+        result.add("uv", OK, "{} at {}".format(uv_version_str, uv.executable), path=uv.executable)
     except UvError as exc:
         result.add("uv", FAIL, str(exc))
         uv = None
@@ -160,12 +199,51 @@ def diagnose(
             "toward the total and are never attributed.".format(", ".join(sorted(layout.unknown))),
             names=sorted(layout.unknown),
         )
+    if layout.obsolete_buckets:
+        result.add(
+            "obsolete buckets",
+            WARN,
+            "{} are older bucket generations left behind by an earlier uv version. "
+            "`uv cache prune` reclaims them.".format(", ".join(layout.obsolete_buckets)),
+            names=list(layout.obsolete_buckets),
+        )
 
     try:
         scan = report_mod.scan(layout, uv, progress=progress)
     except UvError as exc:
         result.add("cache scan", FAIL, str(exc))
         return result
+
+    tag_status, tag_detail = check_cachedir_tag(layout.root)
+    nonempty = scan.total.files > 0 or scan.total.dirs > 1 or bool(layout.buckets)
+    parsed_uv = _parse_uv_version(scan.uv_version or uv_version_str)
+    if tag_status == "ok":
+        result.add("CACHEDIR.TAG", OK, tag_detail, tag_status=tag_status)
+    elif not nonempty:
+        result.add(
+            "CACHEDIR.TAG",
+            OK,
+            "{} (cache is empty)".format(tag_detail),
+            tag_status=tag_status,
+        )
+    else:
+        status = FAIL if (parsed_uv is not None and parsed_uv >= (0, 14, 0)) else WARN
+        result.add(
+            "CACHEDIR.TAG",
+            status,
+            "{}; uv >= 0.14 requires a valid CACHEDIR.TAG in non-empty cache directories "
+            "when running without --force.".format(tag_detail),
+            tag_status=tag_status,
+        )
+
+    if scan.stat_errors > 0:
+        result.add(
+            "scan errors",
+            WARN,
+            "{} path(s) could not be read or stat'd (permissions or path length); "
+            "reported totals may be lower than actual disk usage.".format(scan.stat_errors),
+            stat_errors=scan.stat_errors,
+        )
     # Biggest first: which bucket is eating the disk is the only reason to read this line.
     inventory = "  ".join(
         "{} {}".format(layout.bucket_names.get(name, name), format_size(usage.disk_bytes))

@@ -8,8 +8,43 @@ changes and the numbers stop agreeing, start here.
 Checked 2026-09-02 against `uv 0.12.9 (9f9286029 2026-09-01 x86_64-pc-windows-msvc)`.
 
 Prune-first upgrade rechecked 2026-10-17 against real uv 0.13.1 on Windows and Linux.
-The older excerpts below retain their original version context. Current buckets observed:
-`wheels-v7`, `sdists-v10`, `simple-v26`, `archive-v0`, `interpreter-v4`.
+Re-verified 2026-12-10 against `uv 0.13.13` (released 2026-12-04) and `release/0.14.0` (PR #23560).
+The older excerpts below retain their original version context.
+
+## 2026-12-10 verification (`uv 0.13.13`, `release/0.14.0`, `setup-uv v10.4.2`)
+
+- **Bucket versions (`crates/uv-cache/src/lib.rs`, `CacheBucket::to_str`)**: bumped since `0.13.1` to
+  `wheels-v8` (from `v7`), `sdists-v11` (from `v10`), `simple-v28` (from `v26`),
+  `interpreter-v6` (from `v4`), `flat-index-v7` (from `v6`), and `git-v2` (from `v1`).
+  Unchanged buckets: `archive-v0` (`ARCHIVE_VERSION = 0`), `files-v0`, `builds-v0`,
+  `environments-v2`, `python-v1`, `binaries-v0`, and `osv-v1`. Prefix matching in
+  `discovery.py` handles version bumps without breaking discovery, while `report.scan()`
+  matches the active versioned directory name so obsolete generations remain unattributed.
+- **`release/0.14.0` `CACHEDIR.TAG` requirement (`astral-sh/uv#23609`, merged 2026-12-08)**:
+  `uv cache prune` and `uv cache clean` now call `into_cleanup(force)`, which requires a valid
+  regular `CACHEDIR.TAG` (`Signature: 8a477f597d28d172789f06886806bc55`) in nonempty cache
+  directories unless `--force` is passed. Because `uvcw` never passes `--force`, nonempty
+  caches lacking a valid `CACHEDIR.TAG` fail both prune and clean on `uv >= 0.14.0`.
+  `uvcw doctor` checks `CACHEDIR.TAG` directly and `gc` surfaces a targeted hint on tag errors.
+- **`files-v0` / `content-addressed-cache` (`#19693`, `#21327`)**: `content-addressed-cache`,
+  `cache-size`, and `cache-physical-space` remain opt-in preview features in
+  `crates/uv-preview/src/lib.rs`. `uv cache clean <pkg>` removes `archive-v0` entries but defers
+  `files-v0` object deletion to `Cache::prune_archive_files` inside `uv cache prune`.
+  On Windows, `diskus` counts both `archive-v0` and `files-v0` without hardlink deduplication,
+  so `disk_bytes` sits above `physical_bytes`, and `gc --no-prune` cannot sweep orphaned
+  `files-v0` objects.
+- **CLI and sizing (`crates/uv-cli/src/lib.rs`, `cache_size.rs`, `removal.rs`)**: `uv cache
+  prune|clean|size|dir` still expose no size or age budget flags. `cache_size.rs` still calls
+  `diskus 0.9.0`, `removal.rs` now models fine-grained estimates as
+  `PhysicalBytes::{Unavailable, Measured, LowerBound}`, and `create_link` / `resolve_link`
+  archive links are unchanged.
+- **`astral-sh/setup-uv@v10.4.2` (2026-12-03)**: `src/save-cache.ts` `pruneCache()` still invokes
+  `uv cache prune --ci` (adding `--force` on `uv >= 0.8.24`) when `prune-cache` is enabled
+  (still `false` by default).
+- **Upstream issue and PR status (2026-12-10)**:
+  - [`#5731`](https://github.com/astral-sh/uv/issues/5731) ("uv cache size limit"): open, 34 comments, 63 thumbs-up (last updated 2026-10-12).
+  - [`#20116`](https://github.com/astral-sh/uv/pull/20116) ("Add automatic pruning of unreferenced cache archives"): open and unmerged (updated 2026-10-22), preview-gated, and does not evict referenced old wheels.
+  - [`#23290`](https://github.com/astral-sh/uv/pull/23290) (opened 2026-11-19): open draft PR proposing mark-and-sweep cache pruning via recorded environments.
 
 ## Prune-first sequencing in 1.1.0
 

@@ -154,14 +154,16 @@ def test_composite_action_shell_install_and_modes(real_cache, tmp_path):
     }
     _run(["bash", "-c", install_script], root, env)
     budget = uv.cache_size()
-    for mode in ("report", "dry-run", "gc"):
+    for mode in ("doctor", "report", "dry-run", "gc"):
         obsolete = layout.root / "wheels-v0"
         obsolete.mkdir(exist_ok=True)
         (obsolete / "obsolete-test-bucket").write_bytes(b"x" * 65536)
         env.update(UVCW_MODE=mode, UVCW_MAX_SIZE=str(budget), GITHUB_OUTPUT=str(tmp_path / (mode + "-outputs")))
         _run(["bash", "-c", run_script], root, env)
         data = json.loads((tmp_path / "uvcw-result.json").read_text())
-        if mode == "report":
+        if mode == "doctor":
+            assert data["healthy"] is True
+        elif mode == "report":
             assert {"idna", "mdurl"} <= {p["name"] for p in data["packages"]}
         elif mode == "dry-run":
             assert data["eviction_projection_conditional"] and data["prune_steps"] == []

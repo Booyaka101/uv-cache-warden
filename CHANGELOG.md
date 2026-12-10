@@ -131,7 +131,7 @@ First release.
   previously printed the projection and stopped, which read as success even while `--fail-over`
   was exiting 2.
 
-[1.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.0.3...upgrade/prune-first-1.1.0
+[1.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.2
 [1.0.1]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.1

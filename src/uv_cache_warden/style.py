@@ -36,10 +36,7 @@ def supports_color(stream=None) -> bool:
         return True
     if os.environ.get("TERM") == "dumb":
         return False
-    try:
-        if not stream.isatty():
-            return False
-    except (AttributeError, ValueError):
+    if not _is_tty(stream):
         return False
     if os.name == "nt":
         return _enable_windows_vt(stream)
@@ -222,11 +219,32 @@ class Progress:
         self.stream.write("\r  scanning cache... {:,} entries".format(count))
         self.stream.flush()
 
-    def done(self) -> None:
+    def tick(self) -> None:
+        if not self.enabled:
+            return
+        self._count += 1
+        if self._count == 1 or self._count % 2000 == 0:
+            self(self._count)
+
+    def finish(self) -> None:
         if self._shown:
             self.stream.write("\r" + " " * 46 + "\r")
             self.stream.flush()
             self._shown = False
+        self._start = None
+        self._count = 0
+
+    def done(self) -> None:
+        self.finish()
+
+
+def finish_progress(progress: Optional[object]) -> None:
+    """Clear any active progress line if `progress` exposes `finish` or `done`."""
+    if progress is None:
+        return
+    finisher = getattr(progress, "finish", None) or getattr(progress, "done", None)
+    if callable(finisher):
+        finisher()
 
 
 def _is_tty(stream) -> bool:

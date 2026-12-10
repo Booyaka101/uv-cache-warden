@@ -3,7 +3,16 @@ import io
 import pytest
 
 from uv_cache_warden import style
-from uv_cache_warden.style import LEFT, RIGHT, Progress, Style, labelled, share, supports_color
+from uv_cache_warden.style import (
+    LEFT,
+    RIGHT,
+    Progress,
+    Style,
+    finish_progress,
+    labelled,
+    share,
+    supports_color,
+)
 
 
 class FakeTTY(io.StringIO):
@@ -128,3 +137,47 @@ def test_width_never_collapses_below_a_readable_minimum(monkeypatch):
     narrow = type("Size", (), {"columns": 10})()
     monkeypatch.setattr(style.shutil, "get_terminal_size", lambda default: narrow)
     assert Style().width == style.MIN_WIDTH
+
+
+def test_progress_finish_is_idempotent():
+    stream = FakeTTY()
+    progress = Progress(stream=stream, delay=0.0)
+    progress(0)
+    progress(50000)
+    before = stream.getvalue()
+    assert "50,000 entries" in before
+
+    progress.finish()
+    after_first = stream.getvalue()
+    assert after_first.endswith("\r")
+    assert len(after_first) > len(before)
+
+    # Calling finish() or done() again does not write redundant blanking lines.
+    progress.finish()
+    progress.done()
+    assert stream.getvalue() == after_first
+
+
+def test_progress_tick_prints_after_delay():
+    stream = FakeTTY()
+    progress = Progress(stream=stream, delay=0.0)
+    for _ in range(2000):
+        progress.tick()
+    assert "2,000 entries" in stream.getvalue()
+    finish_progress(progress)
+    assert stream.getvalue().endswith("\r")
+
+
+def test_finish_progress_handles_plain_callable_and_none():
+    called = []
+    finish_progress(None)
+    finish_progress(lambda n: called.append(n))
+    assert called == []
+
+
+def test_supports_color_handles_broken_isatty():
+    class BadTTY:
+        def isatty(self):
+            raise ValueError("closed")
+
+    assert supports_color(BadTTY()) is False

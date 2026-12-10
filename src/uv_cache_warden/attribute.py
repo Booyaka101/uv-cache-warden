@@ -15,7 +15,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Callable, Dict, List, Optional, Sequence, Set
 
 from .discovery import CacheLayout
 from .sizing import scandir_tree
@@ -25,6 +25,7 @@ PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
 
 _SIDECAR_SUFFIXES = frozenset({".lock", ".whl", ".http", ".rev", ".msgpack"})
 _SIDECAR_NAMES = frozenset({"src", ".lock", ".gitignore"})
+_ALWAYS_SIDECAR_NAMES = _SIDECAR_NAMES - {"src"}
 """uv's own filter in `find_archive_references`.
 
 These sit beside a cache entry rather than being one, so they are neither archive links nor a
@@ -160,7 +161,12 @@ def read_link(path: Path, archive_version: Optional[int] = None) -> Optional[str
     return match.group(2)
 
 
-def build(layout: CacheLayout) -> Attribution:
+def build(
+    layout: CacheLayout,
+    *,
+    on_entry: Optional[Callable[[], None]] = None,
+    record_links: bool = True,
+) -> Attribution:
     """Walk the name-indexed buckets once, collecting links and version counts."""
     attribution = Attribution()
     archive_root = layout.path("archive")
@@ -170,9 +176,11 @@ def build(layout: CacheLayout) -> Attribution:
         root = layout.path(bucket)
         if root is None:
             continue
-        for entry, raw_parts in scandir_tree(root, prune=_SIDECAR_NAMES):
+        for entry, raw_parts in scandir_tree(root, prune=_should_prune):
+            if on_entry is not None:
+                on_entry()
             parts = list(raw_parts)
-            if _is_sidecar(parts[-1]):
+            if _is_sidecar(parts):
                 continue
             path = Path(entry.path)
             package = package_from_parts(bucket, parts)
@@ -186,7 +194,8 @@ def build(layout: CacheLayout) -> Attribution:
             if archive_root is not None and not (archive_root / archive_id).is_dir():
                 attribution.unresolved_links += 1
                 continue
-            attribution.links.append(LinkRef(path, archive_id, package))
+            if record_links:
+                attribution.links.append(LinkRef(path, archive_id, package))
             attribution.archive_owners.setdefault(archive_id, set()).add(package)
 
     return attribution
@@ -199,10 +208,24 @@ def _bucket_version(bucket_name: Optional[str]) -> Optional[int]:
     return int(version) if version.isdigit() else None
 
 
-def _is_sidecar(name: str) -> bool:
-    if name in _SIDECAR_NAMES:
+def _should_prune(parts: Sequence[str]) -> bool:
+    """Prune sidecar dirs and unpacked sdist `src` trees, never a package named `src`."""
+    name = parts[-1]
+    if name in _ALWAYS_SIDECAR_NAMES:
         return True
-    suffix = os.path.splitext(name)[1].lower()
+    if name == "src":
+        if len(parts) < 3:
+            return False
+        if len(parts) == 3 and parts[0] in ("index", "url"):
+            return False
+        return True
+    return False
+
+
+def _is_sidecar(parts: Sequence[str]) -> bool:
+    if _should_prune(parts):
+        return True
+    suffix = os.path.splitext(parts[-1])[1].lower()
     return suffix in _SIDECAR_SUFFIXES
 
 

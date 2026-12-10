@@ -8,14 +8,15 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, NoReturn, Optional, Sequence, Tuple
 
 from . import __version__, doctor, gc as gc_mod, report as report_mod
 from .discovery import CacheLayout, DiscoveryError, discover_cache_dir, load_layout
 from .sizing import parse_duration, parse_size
 from .style import Progress, Style
-from .uvcmd import DEFAULT_TIMEOUT, Uv, UvError, UvFailed, UvNotFound, validate_timeout
+from .uvcmd import DEFAULT_TIMEOUT, Uv, UvError, UvNotFound, validate_timeout
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -24,13 +25,27 @@ EXIT_OVER_BUDGET = 2
 PROG = "uvcw"
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """Use EXIT_ERROR (1) for bad CLI syntax so EXIT_OVER_BUDGET (2) is unambiguous."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, "{}: error: {}\n".format(self.prog, message))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog=PROG,
         description="Enforce a size budget on Astral uv's package cache.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Every deletion is performed by uv itself (`uv cache clean`, `uv cache prune`); "
-            "uvcw never unlinks a cache file. Defaults can also be set through UVCW_CACHE_DIR, "
+            "quickstart:\n"
+            "  uvcw doctor\n"
+            "  uvcw report\n"
+            "  uvcw gc --max-size 10GB --dry-run\n"
+            "\n"
+            "Every deletion is performed by uv itself (`uv cache clean`, `uv cache prune`);\n"
+            "uvcw never unlinks a cache file. Defaults can also be set through UVCW_CACHE_DIR,\n"
             "UVCW_UV, UVCW_TIMEOUT, UVCW_MAX_SIZE, UVCW_MIN_FREE, UVCW_MIN_AGE and UVCW_KEEP."
         ),
     )
@@ -58,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=report_mod.SORT_SIZE,
         help="Order packages by size (default), by age (coldest first, the order gc evicts in) "
         "or by name.",
+    )
+    report_parser.add_argument(
+        "--buckets",
+        action="store_true",
+        help="Show a per-bucket size and role breakdown below the package table.",
     )
     report_parser.set_defaults(handler=_cmd_report)
 
@@ -87,7 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="PKG",
-        help="Never clean this package (normalized name). Repeatable. Does not restrict native pruning.",
+        help="Never clean matching packages (normalized name or glob, e.g. 'nvidia-*'). "
+        "Repeatable and comma-separated. Does not restrict native pruning.",
     )
     gc_parser.add_argument(
         "--dry-run",
@@ -156,7 +177,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return EXIT_ERROR
     try:
+        _validate_json_file(getattr(args, "json_file", None))
         return args.handler(args)
+    except ValueError as exc:
+        return _fail(str(exc))
     except UvNotFound as exc:
         return _fail(str(exc))
     except DiscoveryError as exc:
@@ -167,6 +191,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _fail("interrupted")
     except OSError as exc:
         return _fail("filesystem error: {}".format(exc))
+
+
+def _validate_json_file(json_file: Optional[str]) -> None:
+    if json_file is None:
+        return
+    if not json_file.strip():
+        raise ValueError("--json-file path must not be empty")
+    target = Path(json_file)
+    if target.exists() and target.is_dir():
+        raise ValueError("--json-file path is a directory: {}".format(target))
+    parent = target.parent
+    if not parent.exists():
+        raise ValueError("--json-file parent directory does not exist: {}".format(parent))
+    if not parent.is_dir():
+        raise ValueError("--json-file parent is not a directory: {}".format(parent))
+    if target.exists():
+        if not os.access(str(target), os.W_OK):
+            raise ValueError("--json-file is not writable: {}".format(target))
+        return
+    try:
+        with tempfile.TemporaryFile(dir=str(parent)):
+            pass
+    except OSError as exc:
+        raise ValueError(
+            "--json-file parent directory is not writable ({}): {}".format(parent, exc)
+        )
 
 
 def _fail(message: str) -> int:
@@ -192,7 +242,7 @@ def _timeout(args: argparse.Namespace) -> float:
         try:
             return validate_timeout(float(raw))
         except ValueError:
-            raise DiscoveryError("UVCW_TIMEOUT must be a number of seconds, got {!r}".format(raw))
+            raise ValueError("UVCW_TIMEOUT must be a number of seconds, got {!r}".format(raw))
     return DEFAULT_TIMEOUT
 
 
@@ -240,14 +290,21 @@ def _cmd_report(args: argparse.Namespace) -> int:
     try:
         result = report_mod.scan(layout, uv, progress=progress)
     finally:
-        progress.done()
+        progress.finish()
     top = _row_limit(args)
     _emit(
         args,
         report_mod.to_json(result, top=None if args.all else args.top, sort=args.sort),
-        report_mod.render(result, top=top, sort=args.sort, style=style),
+        report_mod.render(
+            result, top=top, sort=args.sort, style=style, show_buckets=args.buckets
+        ),
     )
     return EXIT_OK
+
+
+def _emit_header(text: str) -> None:
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
@@ -273,36 +330,35 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         except ValueError as exc:
             return _fail(str(exc))
 
-    keep: List[str] = list(args.keep)
+    keep: List[str] = []
+    for raw in args.keep:
+        keep.extend(_split_env(raw))
     keep.extend(_split_env(os.environ.get("UVCW_KEEP")))
 
     uv, layout = _open(args, echo=not args.json)
-    try:
-        current = uv.cache_size()
-    except UvFailed:
-        current = None
-    if current is None:
-        from .sizing import measure_tree
-
-        current = measure_tree(layout.root).disk_bytes
-    budget, bound_by = gc_mod.budget_for(current, layout.root, max_size, min_free)
-
     progress = _progress(args)
+    on_header = None if args.json else _emit_header
     try:
         result = gc_mod.run(
             layout,
             uv,
-            budget=budget,
+            max_size=max_size,
+            min_free=min_free,
             min_age=min_age,
             keep=keep,
             dry_run=args.dry_run,
             prune=args.prune,
             progress=progress,
-            bound_by=bound_by,
+            on_header=on_header,
+            style=style,
         )
     finally:
-        progress.done()
-    _emit(args, gc_mod.to_json(result), gc_mod.render(result, style=style))
+        progress.finish()
+    _emit(
+        args,
+        gc_mod.to_json(result),
+        gc_mod.render(result, style=style, include_header=on_header is None),
+    )
 
     if args.fail_over and result.over_budget:
         return EXIT_OVER_BUDGET
@@ -318,7 +374,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             cache_dir=override, uv_path=args.uv, progress=progress, timeout=_timeout(args)
         )
     finally:
-        progress.done()
+        progress.finish()
     _emit(args, diagnosis.as_json(), doctor.render(diagnosis, style=style))
     return EXIT_ERROR if diagnosis.failed else EXIT_OK
 

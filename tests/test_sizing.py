@@ -1,9 +1,11 @@
 import os
+import stat
+from types import SimpleNamespace
 
 import pytest
 
 from uv_cache_warden import sizing
-from uv_cache_warden.sizing import POSIX, Counter, Usage, format_size, measure_tree
+from uv_cache_warden.sizing import POSIX, Counter, Usage, WalkResult, format_size, measure_tree
 
 from conftest import write_file
 
@@ -147,3 +149,139 @@ def test_directory_atime_does_not_count_as_use(tmp_path):
     os.utime(str(tmp_path / "pkg"), (2_000_000_000, 1_000_000))
     usage = measure_tree(tmp_path / "pkg")
     assert usage.last_used == 1_000_000
+
+
+def test_walk_reuses_entry_stat_on_posix_and_reparse_on_windows(monkeypatch, tmp_path):
+    sub = tmp_path / "sub"
+    write_file(sub / "file.bin", 32)
+    outside = tmp_path.parent / (tmp_path.name + "_outside")
+    outside.mkdir(exist_ok=True)
+    link_dir = tmp_path / "junction_link"
+    linked = False
+    try:
+        _link_directory(outside, link_dir)
+        linked = True
+    except (OSError, NotImplementedError, ImportError):
+        linked = False
+
+    stat_paths = []
+    real_stat = os.stat
+
+    def spy_stat(path, *args, **kwargs):
+        stat_paths.append(os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    # On Windows, non-reparse dirs and files need os.stat for NTFS index size & inodes,
+    # while reparse points reuse entry.stat() without extra os.stat.
+    monkeypatch.setattr(sizing, "POSIX", False)
+    monkeypatch.setattr(os, "stat", spy_stat)
+    items = list(sizing.walk(tmp_path))
+    assert str(tmp_path) in stat_paths
+    assert str(sub) in stat_paths
+    assert str(sub / "file.bin") in stat_paths
+    if linked:
+        assert str(link_dir) not in stat_paths
+
+    # On POSIX, walk() reuses DirEntry.stat() for all children without extra os.stat.
+    stat_paths.clear()
+    monkeypatch.setattr(sizing, "POSIX", True)
+    items_posix = list(sizing.walk(tmp_path))
+    assert len(items_posix) == len(items)
+    assert stat_paths == [str(tmp_path)]
+
+
+def test_walk_and_counter_count_stat_and_scandir_errors(monkeypatch, tmp_path):
+    good = tmp_path / "good"
+    bad_dir = tmp_path / "bad_dir"
+    bad_file = tmp_path / "bad_file.bin"
+    write_file(good / "ok.bin", 16)
+    bad_dir.mkdir()
+    write_file(bad_file, 16)
+
+    real_scandir = os.scandir
+
+    def failing_scandir(path):
+        if os.fspath(path) == str(bad_dir):
+            raise PermissionError("blocked dir")
+        return real_scandir(path)
+
+    real_stat = os.stat
+
+    def failing_stat(path, *args, **kwargs):
+        if os.fspath(path) == str(bad_file):
+            raise OSError("path too long")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", failing_scandir)
+    monkeypatch.setattr(sizing, "POSIX", False)
+    monkeypatch.setattr(os, "stat", failing_stat)
+
+    walk_res = sizing.walk(tmp_path)
+    assert isinstance(walk_res, WalkResult)
+    entries = list(walk_res)
+    assert walk_res.stat_errors == 2
+    assert any(parts == ("good", "ok.bin") for _, parts, _, _ in entries)
+
+    counter = Counter()
+    measure_tree(tmp_path, counter=counter)
+    assert counter.stat_errors == 2
+
+
+def test_counter_atime_sampling_uses_regular_files_and_nanoseconds():
+    counter = Counter()
+    usage = Usage()
+
+    # Symlink with equal atime/mtime must not affect regular-file atime sampling.
+    symlink_st = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777,
+        st_size=10,
+        st_blocks=0,
+        st_nlink=1,
+        st_dev=1,
+        st_ino=1,
+        st_mtime=100.0,
+        st_atime=100.0,
+        st_mtime_ns=100_000_000_000,
+        st_atime_ns=100_000_000_000,
+    )
+    counter.add(usage, symlink_st, is_dir=False)
+    assert counter.atime_samples == 0
+    assert counter.atime_equal_mtime == 0
+
+    # Regular file read within the same second (different ns) must not look frozen.
+    subsec_st = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644,
+        st_size=10,
+        st_blocks=1,
+        st_nlink=1,
+        st_dev=1,
+        st_ino=2,
+        st_mtime=100.1,
+        st_atime=100.9,
+        st_mtime_ns=100_100_000_000,
+        st_atime_ns=100_900_000_000,
+    )
+    for idx in range(25):
+        subsec_st_i = SimpleNamespace(**{**subsec_st.__dict__, "st_ino": idx + 10})
+        counter.add(usage, subsec_st_i, is_dir=False)
+    assert counter.atime_samples == 25
+    assert counter.atime_equal_mtime == 0
+    assert counter.atime_looks_frozen is False
+
+    # Fallback without *_ns attributes compares float timestamps directly.
+    no_ns_counter = Counter()
+    no_ns_equal = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644,
+        st_size=10,
+        st_blocks=1,
+        st_nlink=1,
+        st_dev=1,
+        st_ino=100,
+        st_mtime=200.0,
+        st_atime=200.0,
+    )
+    for idx in range(20):
+        no_ns_counter.add(Usage(), SimpleNamespace(**{**no_ns_equal.__dict__, "st_ino": 100 + idx}), is_dir=False)
+    assert no_ns_counter.atime_samples == 20
+    assert no_ns_counter.atime_equal_mtime == 20
+    assert no_ns_counter.atime_looks_frozen is True

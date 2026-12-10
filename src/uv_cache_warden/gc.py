@@ -8,6 +8,7 @@ survive. So when the measured size is still over budget and eligible packages re
 analysis runs again. `MAX_ROUNDS` bounds that; a round which evicts nothing ends it.
 """
 
+import fnmatch
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -19,10 +20,10 @@ from .attribute import is_package_name, normalize_name
 from .discovery import CacheLayout, DiscoveryError, load_layout
 from .report import Scan
 from .sizing import format_age, format_size, measure_tree
-from .style import LEFT, RIGHT, Style, table
-from .uvcmd import Uv, UvFailed
+from .style import LEFT, RIGHT, Style, finish_progress, table
+from .uvcmd import Uv, UvFailed, is_cachedir_tag_error
 
-MAX_ROUNDS = 3
+MAX_ROUNDS = 10
 
 BOUND_MAX_SIZE = "--max-size"
 BOUND_MIN_FREE = "--min-free"
@@ -69,6 +70,7 @@ class Plan:
     projected: int = 0
     unattributed_bytes: int = 0
     protected_bytes: int = 0
+    pruneable_bytes: int = 0
     package_count: int = 0
     """Attributed packages in the cache, so the plan can say how much of it is going."""
 
@@ -111,6 +113,7 @@ class Result:
     bound_by: str = BOUND_MAX_SIZE
     free_before: Optional[int] = None
     free_after: Optional[int] = None
+    min_free: Optional[int] = None
     rounds: int = 0
     duration: float = 0.0
 
@@ -135,7 +138,15 @@ class Result:
 
     @property
     def over_budget(self) -> bool:
-        return self.projected_after > self.budget
+        if self.projected_after > self.budget:
+            return True
+        if self.min_free is not None and self.projected_after == 0:
+            free = self.free_before if self.dry_run else self.free_after
+            if free is None:
+                free = self.free_before
+            if free is not None and free < self.min_free:
+                return True
+        return False
 
 
 def budget_for(
@@ -167,6 +178,38 @@ def budget_for(
     return min(candidates, key=lambda item: item[0])
 
 
+def normalize_keep_pattern(raw: str) -> str:
+    """Normalize a `--keep` pattern for matching against normalized package names.
+
+    Lowercases and collapses `[._-]+` runs to `-` outside `[...]` character classes
+    while preserving glob metacharacters (`*`, `?`, `[...]`).
+    """
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "[":
+            j = i + 1
+            if j < n and raw[j] == "!":
+                j += 1
+            if j < n and raw[j] == "]":
+                j += 1
+            close = raw.find("]", j)
+            if close != -1:
+                out.append(raw[i : close + 1].lower())
+                i = close + 1
+                continue
+        if ch in "._-":
+            while i + 1 < n and raw[i + 1] in "._-":
+                i += 1
+            out.append("-")
+        else:
+            out.append(ch.lower())
+        i += 1
+    return "".join(out)
+
+
 def plan(
     scan: Scan,
     budget: int,
@@ -176,7 +219,14 @@ def plan(
     excluded: Sequence[str] = (),
 ) -> Plan:
     """Decide which packages to evict, oldest first, stopping as soon as the budget is met."""
-    keep_set = {normalize_name(name) for name in keep}
+    keep_exact = set()
+    keep_globs: List[str] = []
+    for raw in keep:
+        pattern = normalize_keep_pattern(raw)
+        if any(ch in pattern for ch in "*?["):
+            keep_globs.append(pattern)
+        else:
+            keep_exact.add(pattern)
     excluded_set = {normalize_name(name) for name in excluded}
     current = size_before if size_before is not None else scan.total.disk_bytes
     result = Plan(
@@ -185,6 +235,7 @@ def plan(
         projected=current,
         unattributed_bytes=scan.unattributed.disk_bytes,
         protected_bytes=scan.protected.disk_bytes,
+        pruneable_bytes=scan.pruneable_bytes,
         package_count=len(scan.packages),
     )
     if current <= budget:
@@ -196,7 +247,9 @@ def plan(
         if normalized in excluded_set:
             continue
         age = scan.age_of(package)
-        if normalized in keep_set:
+        if normalized in keep_exact or any(
+            fnmatch.fnmatchcase(normalized, pat) for pat in keep_globs
+        ):
             result.skipped.append(Skipped(package.name, package.usage.disk_bytes, SKIP_KEEP))
             continue
         if not is_package_name(package.name):
@@ -225,18 +278,35 @@ def plan(
 def run(
     layout: CacheLayout,
     uv: Uv,
-    budget: int,
+    budget: Optional[int] = None,
     min_age: float = 0.0,
     keep: Sequence[str] = (),
     dry_run: bool = False,
     prune: bool = True,
     progress: Optional[Callable[[int], None]] = None,
     bound_by: str = BOUND_MAX_SIZE,
+    *,
+    max_size: Optional[int] = None,
+    min_free: Optional[int] = None,
+    initial_size: Optional[int] = None,
+    initial_size_checked: bool = False,
+    on_header: Optional[Callable[[str], None]] = None,
+    style: Optional[Style] = None,
 ) -> Result:
     """Prune before selecting packages. `dry_run` invokes no mutating uv command."""
+    if budget is None and max_size is None and min_free is None:
+        raise ValueError("at least one of budget, max_size, or min_free is required")
     started = time.time()
-    scan = report_mod.scan(layout, uv, progress=progress)
+    scan = report_mod.scan(
+        layout,
+        uv,
+        progress=progress,
+        uv_total=initial_size,
+        uv_total_checked=initial_size_checked,
+    )
     size_before = scan.uv_cache_size if scan.uv_cache_size is not None else scan.total.disk_bytes
+    if budget is None:
+        budget, bound_by = budget_for(size_before, layout.root, max_size=max_size, min_free=min_free)
 
     result = Result(
         cache_dir=str(layout.root),
@@ -247,23 +317,35 @@ def run(
         atime_reliable=scan.atime_reliable,
         bound_by=bound_by,
         free_before=_free(layout.root),
+        min_free=min_free,
         eviction_projection_conditional=dry_run and prune and size_before > budget,
     )
+    if on_header is not None:
+        on_header("\n".join(_render_header(result, style if style is not None else Style())))
 
     initially_over = size_before > budget
     current_scan: Optional[Scan] = scan
     current_size = size_before
+    measured_uv_size: Optional[int] = scan.uv_cache_size
+    measured_uv_checked = True
     evicted_names: Dict[str, None] = {}
 
     if initially_over and not dry_run and prune:
-        _prune(result, "initial", uv, layout)
+        finish_progress(progress)
+        measured_uv_size, measured_uv_checked = _prune(result, "initial", uv, layout)
         current_scan = None
         current_size = result.size_after
 
     for round_index in range(MAX_ROUNDS):
         if current_scan is None:
             layout = load_layout(layout.root, source=layout.source, allow_empty=True)
-            current_scan = report_mod.scan(layout, uv, progress=progress)
+            current_scan = report_mod.scan(
+                layout,
+                uv,
+                progress=progress,
+                uv_total=measured_uv_size,
+                uv_total_checked=measured_uv_checked,
+            )
             current_size = (
                 current_scan.uv_cache_size
                 if current_scan.uv_cache_size is not None
@@ -289,11 +371,15 @@ def run(
             result.evicted = [Eviction(c.name, c.disk_bytes, True, "dry run") for c in step.evict]
             break
 
+        finish_progress(progress)
+        round_start_size = current_size
+        round_succeeded = 0
         for candidate in step.evict:
             # Recorded before the call, so a package uv refused to clean is not retried next round.
             evicted_names[candidate.name] = None
             outcome = uv.cache_clean(candidate.name)
             if outcome.ok:
+                round_succeeded += 1
                 result.evicted.append(Eviction(candidate.name, candidate.disk_bytes, True))
             else:
                 result.evicted.append(
@@ -306,13 +392,16 @@ def run(
                 )
 
         current_scan = None
-        measured = _measure(uv, layout)
+        measured, measured_uv_size, measured_uv_checked = _measure(uv, layout)
         current_size = measured
         result.size_after = measured
         if measured <= budget:
             break
+        if round_succeeded == 0 or measured >= round_start_size:
+            break
 
     if not dry_run and prune and result.succeeded:
+        finish_progress(progress)
         _prune(result, "final", uv, layout)
 
     result.free_after = _free(layout.root)
@@ -320,7 +409,9 @@ def run(
     return result
 
 
-def _prune(result: Result, stage: str, uv: Uv, layout: CacheLayout) -> None:
+def _prune(
+    result: Result, stage: str, uv: Uv, layout: CacheLayout
+) -> Tuple[Optional[int], bool]:
     outcome = uv.cache_prune()
     detail = ""
     if not outcome.ok:
@@ -329,13 +420,15 @@ def _prune(result: Result, stage: str, uv: Uv, layout: CacheLayout) -> None:
         result.prune_detail = "; ".join(filter(None, (result.prune_detail, failure)))
     result.pruned = result.pruned or outcome.ok
     # A nonzero exit can follow partial mutation. Always measure before doing anything else.
-    result.size_after = _measure(uv, layout)
+    measured, uv_size, uv_checked = _measure(uv, layout)
+    result.size_after = measured
     result.prune_steps.append({
         "stage": stage,
         "ok": outcome.ok,
         "detail": detail,
         "size_after_bytes": result.size_after,
     })
+    return uv_size, uv_checked
 
 
 def _free(root: Path) -> Optional[int]:
@@ -345,14 +438,14 @@ def _free(root: Path) -> Optional[int]:
         return None
 
 
-def _measure(uv: Uv, layout: CacheLayout) -> int:
+def _measure(uv: Uv, layout: CacheLayout) -> Tuple[int, Optional[int], bool]:
     try:
         size = uv.cache_size()
     except UvFailed:
         size = None
     if size is not None:
-        return size
-    return measure_tree(layout.root).disk_bytes
+        return size, size, True
+    return measure_tree(layout.root).disk_bytes, None, True
 
 
 def _first_error(stderr: str) -> str:
@@ -365,8 +458,7 @@ def _first_error(stderr: str) -> str:
     return ""
 
 
-def render(result: Result, style: Optional[Style] = None) -> str:
-    style = style if style is not None else Style()
+def _render_header(result: Result, style: Style) -> List[str]:
     lines: List[str] = [
         "{}  budget {} ({})  currently {}".format(
             style.heading("cache " + result.cache_dir),
@@ -379,8 +471,21 @@ def render(result: Result, style: Optional[Style] = None) -> str:
         lines.append(
             style.dim("  {} free on this filesystem".format(format_size(result.free_before)))
         )
+    if (result.size_before > result.budget or result.over_budget) and not result.atime_reliable:
+        lines.append(
+            style.note(
+                "access times are not tracked on this filesystem, so eviction order is by "
+                "write time rather than true last use."
+            )
+        )
+    return lines
 
-    if result.size_before <= result.budget:
+
+def render(result: Result, style: Optional[Style] = None, include_header: bool = True) -> str:
+    style = style if style is not None else Style()
+    lines: List[str] = _render_header(result, style) if include_header else []
+
+    if result.size_before <= result.budget and not result.over_budget:
         lines.append(
             style.paint(
                 "Already under budget ({} <= {}). Nothing to do.".format(
@@ -390,14 +495,6 @@ def render(result: Result, style: Optional[Style] = None) -> str:
             )
         )
         return "\n".join(lines)
-
-    if not result.atime_reliable:
-        lines.append(
-            style.note(
-                "access times are not tracked on this filesystem, so eviction order is by "
-                "write time rather than true last use."
-            )
-        )
 
     if not result.evicted:
         if not result.over_budget and result.prune_steps:
@@ -413,7 +510,8 @@ def render(result: Result, style: Optional[Style] = None) -> str:
         lines.extend(_outcome(result, style))
         return "\n".join(lines)
 
-    lines.append("")
+    if lines:
+        lines.append("")
     total_packages = result.plans[0].package_count if result.plans else 0
     lines.append(
         style.heading(
@@ -455,6 +553,14 @@ def _outcome(result: Result, style: Style) -> List[str]:
         )
         if result.eviction_projection_conditional:
             lines.append("A real run prunes first; projected package evictions may disappear.")
+        pruneable = result.plans[-1].pruneable_bytes if result.plans else 0
+        if pruneable > 0:
+            lines.append(
+                "{} in pruneable targets (environments, builds, obsolete buckets, or "
+                "unreferenced archives) can be reclaimed by `uv cache prune`.".format(
+                    format_size(pruneable)
+                )
+            )
     else:
         if result.prune_detail:
             lines.append(style.paint("uv cache prune failed: " + result.prune_detail, "red"))
@@ -477,6 +583,16 @@ def _outcome(result: Result, style: Style) -> List[str]:
                     "red",
                 )
             )
+        has_tag_error = bool(
+            result.prune_detail and is_cachedir_tag_error(result.prune_detail)
+        ) or any(is_cachedir_tag_error(item.detail) for item in result.failed)
+        if has_tag_error:
+            lines.append(
+                style.note(
+                    "uv >= 0.14 requires a valid CACHEDIR.TAG in non-empty cache directories "
+                    "when running without --force; run `uvcw doctor` to inspect it."
+                )
+            )
     if result.over_budget:
         lines.extend(_explain_shortfall(result, style))
     elif not result.dry_run and result.evicted:
@@ -491,14 +607,32 @@ def _explain_shortfall(result: Result, style: Style) -> List[str]:
     saying so reads as success, and `--fail-over` would then exit 2 with no stated reason.
     """
     short = result.projected_after - result.budget
-    lines = [
-        style.paint(
-            "{} still over budget by {}.".format(
-                "projected:" if result.dry_run else "result:", format_size(short)
-            ),
-            "yellow",
-        )
-    ]
+    if short <= 0 and result.min_free is not None:
+        free = result.free_before if result.dry_run else result.free_after
+        if free is None:
+            free = result.free_before
+        disk_short = max(0, result.min_free - (free or 0))
+        lines = [
+            style.paint(
+                "{} cache is empty (0 B) while free disk space ({}) is still {} below "
+                "--min-free ({}).".format(
+                    "projected:" if result.dry_run else "result:",
+                    format_size(free or 0),
+                    format_size(disk_short),
+                    format_size(result.min_free),
+                ),
+                "yellow",
+            )
+        ]
+    else:
+        lines = [
+            style.paint(
+                "{} still over budget by {}.".format(
+                    "projected:" if result.dry_run else "result:", format_size(short)
+                ),
+                "yellow",
+            )
+        ]
     last = result.plans[-1] if result.plans else None
     if last is None:
         return lines
@@ -521,7 +655,9 @@ def _explain_shortfall(result: Result, style: Style) -> List[str]:
 
 
 def to_json(result: Result) -> dict:
+    final_plan = result.plans[-1] if result.plans else None
     return {
+        "schema_version": 1,
         "cache_dir": result.cache_dir,
         "dry_run": result.dry_run,
         "budget_bytes": result.budget,
@@ -543,7 +679,8 @@ def to_json(result: Result) -> dict:
         "package_count": result.plans[0].package_count if result.plans else 0,
         "failed": [item.as_json() for item in result.failed],
         "skipped": [item.as_json() for item in result.skipped],
-        "unattributed_bytes": result.plans[0].unattributed_bytes if result.plans else 0,
-        "protected_bytes": result.plans[0].protected_bytes if result.plans else 0,
+        "unattributed_bytes": final_plan.unattributed_bytes if final_plan else 0,
+        "protected_bytes": final_plan.protected_bytes if final_plan else 0,
+        "pruneable_bytes": final_plan.pruneable_bytes if final_plan else 0,
         "duration_seconds": result.duration,
     }

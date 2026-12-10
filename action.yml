@@ -22,11 +22,11 @@ inputs:
     required: false
     default: ""
   keep:
-    description: Comma-separated package names to never clean. Does not restrict native uv pruning.
+    description: Comma-separated package names or glob patterns (e.g. torch,nvidia-*) to never clean. Does not restrict native uv pruning.
     required: false
     default: ""
   mode:
-    description: gc (evict down to the budget), dry-run (plan only, changes nothing) or report.
+    description: gc (evict down to the budget), dry-run (plan only, changes nothing), report, or doctor.
     required: false
     default: gc
   fail-over:
@@ -85,21 +85,31 @@ runs:
         UVCW_INSTALL_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        install_args=(--quiet --no-cache)
         case "${UVCW_INSTALL_VERSION}" in
           "")      spec="uv-cache-warden" ;;
-          local)   spec="${GITHUB_ACTION_PATH}" ;;
+          local)   spec="${GITHUB_ACTION_PATH}"; install_args+=(--reinstall) ;;
           *)       spec="uv-cache-warden==${UVCW_INSTALL_VERSION}" ;;
         esac
         if command -v uv >/dev/null 2>&1; then
-          uv tool install --quiet "${spec}"
+          uv tool install "${install_args[@]}" "${spec}"
           # `uv tool install` does not put its bin directory on PATH for us.
-          bindir="$(uv tool dir --bin 2>/dev/null || true)"
+          bindir="$(uv tool dir --bin 2>/dev/null | tr -d '\r' || true)"
           echo "${bindir:-$HOME/.local/bin}" >> "${GITHUB_PATH}"
         elif command -v pipx >/dev/null 2>&1; then
           pipx install "${spec}"
         else
-          py=python3
-          command -v python3 >/dev/null 2>&1 || py=python
+          py=""
+          for c in python3 python; do
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then
+              py="$c"
+              break
+            fi
+          done
+          if [ -z "${py}" ]; then
+            echo "::error::no runnable python3 or python found on PATH"
+            exit 1
+          fi
           "${py}" -m pip install --disable-pip-version-check --quiet "${spec}"
         fi
 
@@ -128,6 +138,8 @@ runs:
 
         if [ "${UVCW_MODE}" = "report" ]; then
           uvcw report --json-file "${result}" || status=$?
+        elif [ "${UVCW_MODE}" = "doctor" ]; then
+          uvcw doctor --json-file "${result}" || status=$?
         else
           if [ -z "${UVCW_MAX_SIZE}" ] && [ -z "${UVCW_MIN_FREE}" ]; then
             echo "::error::mode '${UVCW_MODE}' needs max-size, min-free, or both"
@@ -137,7 +149,7 @@ runs:
           case "${UVCW_MODE}" in
             gc) ;;
             dry-run) args+=(--dry-run) ;;
-            *) echo "::error::unknown mode '${UVCW_MODE}' (expected gc, dry-run or report)"; exit 1 ;;
+            *) echo "::error::unknown mode '${UVCW_MODE}' (expected gc, dry-run, report or doctor)"; exit 1 ;;
           esac
           if [ "${UVCW_FAIL_OVER}" = "true" ]; then args+=(--fail-over); fi
           if [ "${UVCW_NO_PRUNE:-false}" = "true" ]; then args+=(--no-prune); fi
@@ -150,25 +162,59 @@ runs:
           exit "${status}"
         fi
 
-        py=python3
-        command -v python3 >/dev/null 2>&1 || py=python
+        py=""
+        for c in python3 python; do
+          if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then
+            py="$c"
+            break
+          fi
+        done
+        if [ -z "${py}" ]; then
+          echo "::error::no runnable python3 or python found on PATH"
+          exit 1
+        fi
         "${py}" - "${result}" <<'PY'
         import json, os, sys
 
-        with open(sys.argv[1]) as handle:
+        with open(sys.argv[1], encoding="utf-8") as handle:
             data = json.load(handle)
 
-        if "total" in data:
+        if "checks" in data:
+            checks = [c for c in data.get("checks", []) if isinstance(c, dict)]
+            by_name = {c.get("name"): c for c in checks}
+            recon = by_name.get("reconciliation", {})
+            buckets_check = by_name.get("bucket sizes", {})
+            total_bytes = 0
+            if isinstance(recon.get("uvcw_bytes"), int):
+                total_bytes = recon["uvcw_bytes"]
+            elif isinstance(recon.get("uv_cache_size_bytes"), int):
+                total_bytes = recon["uv_cache_size_bytes"]
+            elif isinstance(buckets_check.get("buckets"), dict):
+                total_bytes = sum(v for v in buckets_check["buckets"].values() if isinstance(v, int))
+            elif isinstance(data.get("buckets"), dict):
+                total_bytes = sum(v for v in data["buckets"].values() if isinstance(v, int))
+            before = after = total_bytes
+            reclaimed, evicted = 0, 0
+            if "healthy" in data:
+                over = not data["healthy"]
+            elif "ok" in data:
+                over = not data["ok"]
+            else:
+                over = any(c.get("status") == "fail" for c in checks)
+            kind = "doctor"
+        elif "total" in data:
             before = after = data["total"]["disk_bytes"]
             reclaimed, evicted, over = 0, 0, False
+            kind = "report"
         else:
             before = data["size_before_bytes"]
             after = data["size_after_bytes"]
             reclaimed = data["reclaimed_bytes"]
             evicted = data["evicted_count"]
             over = data["over_budget"]
+            kind = "gc"
 
-        with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
             handle.write("size-before={}\n".format(before))
             handle.write("size-after={}\n".format(after))
             handle.write("reclaimed={}\n".format(reclaimed))
@@ -177,25 +223,92 @@ runs:
             handle.write("json-path={}\n".format(sys.argv[1]))
 
         if os.environ.get("UVCW_SUMMARY") == "true" and os.environ.get("GITHUB_STEP_SUMMARY"):
-            def gib(value):
-                return "{:.2f} GiB".format(value / 2 ** 30)
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
+            def fmt_bytes(value):
+                num = float(value)
+                units = ("B", "KiB", "MiB", "GiB", "TiB")
+                idx = 0
+                while abs(num) >= 1024.0 and idx < len(units) - 1:
+                    num /= 1024.0
+                    idx += 1
+                if idx == 0:
+                    return "{:.0f} B".format(num)
+                return "{:.1f} {}".format(num, units[idx])
+
+            def esc(text):
+                return str(text).replace("|", "\\|").replace("\n", " ")
+
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
                 handle.write("### uv cache warden\n\n")
                 handle.write("| | |\n|---|---|\n")
-                handle.write("| cache before | {} |\n".format(gib(before)))
-                handle.write("| cache after | {} |\n".format(gib(after)))
-                handle.write("| reclaimed | {} |\n".format(gib(reclaimed)))
-                handle.write("| packages evicted | {} |\n".format(evicted))
-                handle.write("| over budget | {} |\n".format(over))
-                for step in data.get("prune_steps", []):
-                    handle.write("| {} prune | {}; cache after {} |\n".format(
-                        step["stage"], "ok" if step["ok"] else "failed", gib(step["size_after_bytes"])))
-                if data.get("eviction_projection_conditional"):
-                    handle.write("\nDry run: package evictions are conditional. A real run prunes first.\n")
-                if data.get("dry_run"):
-                    handle.write("\nCache after is measured and unchanged; packages evicted is the projection.\n")
-                elif data.get("prune_steps") and not evicted and not over:
-                    handle.write("\nBudget met by initial prune; no packages cleaned.\n")
+                if kind == "doctor":
+                    handle.write("| healthy | {} |\n".format("false" if over else "true"))
+                    handle.write("| cache size | {} |\n".format(fmt_bytes(after)))
+                    for check in checks:
+                        handle.write("| {} | [{}] {} |\n".format(
+                            esc(check.get("name", "")),
+                            esc(check.get("status", "")),
+                            esc(check.get("detail", "")),
+                        ))
+                elif kind == "report":
+                    handle.write("| cache size | {} |\n".format(fmt_bytes(after)))
+                    pkg_count = data.get("package_count", len(data.get("packages", [])))
+                    handle.write("| packages | {} |\n".format(pkg_count))
+                    unattr = data.get("unattributed", {}).get("disk_bytes", 0)
+                    prot = data.get("protected", {}).get("disk_bytes", 0)
+                    if unattr:
+                        handle.write("| unattributed | {} |\n".format(fmt_bytes(unattr)))
+                    if prot:
+                        handle.write("| protected | {} |\n".format(fmt_bytes(prot)))
+                    if data.get("uv_cache_size_bytes") is not None:
+                        handle.write("| uv cache size | {} |\n".format(fmt_bytes(data["uv_cache_size_bytes"])))
+                else:
+                    handle.write("| cache before | {} |\n".format(fmt_bytes(before)))
+                    handle.write("| cache after | {} |\n".format(fmt_bytes(after)))
+                    if data.get("budget_bytes") is not None:
+                        bound = data.get("bound_by", "")
+                        b_str = fmt_bytes(data["budget_bytes"]) + (" ({})".format(bound) if bound else "")
+                        handle.write("| budget | {} |\n".format(b_str))
+                    handle.write("| reclaimed | {} |\n".format(fmt_bytes(reclaimed)))
+                    handle.write("| packages evicted | {} |\n".format(evicted))
+                    handle.write("| over budget | {} |\n".format(over))
+                    for step in data.get("prune_steps", []):
+                        handle.write("| {} prune | {}; cache after {} |\n".format(
+                            step["stage"], "ok" if step["ok"] else "failed", fmt_bytes(step["size_after_bytes"])))
+                    if over:
+                        bound = data.get("bound_by", "")
+                        if data.get("budget_bytes") is not None:
+                            budget = data["budget_bytes"]
+                            projected = after
+                            if data.get("dry_run"):
+                                projected = max(0, before - sum(
+                                    item.get("disk_bytes", 0) for item in data.get("evicted", []) if item.get("ok", True)
+                                ))
+                            shortfall = max(0, projected - budget)
+                            msg = "Still over budget{} by {}.".format(
+                                " ({})".format(bound) if bound else "", fmt_bytes(shortfall)
+                            )
+                        else:
+                            msg = "Still over budget{}.".format(" ({})".format(bound) if bound else "")
+                        held = {}
+                        for item in data.get("skipped", []):
+                            reason = item.get("reason", "skipped")
+                            held[reason] = held.get(reason, 0) + item.get("disk_bytes", 0)
+                        parts = ["{} {}".format(fmt_bytes(v), k) for k, v in sorted(held.items(), key=lambda kv: -kv[1])]
+                        if data.get("unattributed_bytes"):
+                            parts.append("{} unattributed".format(fmt_bytes(data["unattributed_bytes"])))
+                        if data.get("protected_bytes"):
+                            parts.append("{} protected".format(fmt_bytes(data["protected_bytes"])))
+                        if data.get("failed"):
+                            parts.append("{} clean failed".format(len(data["failed"])))
+                        if parts:
+                            msg += " Held back: " + "; ".join(parts) + "."
+                        handle.write("\n" + msg + "\n")
+                    if data.get("eviction_projection_conditional"):
+                        handle.write("\nDry run: package evictions are conditional. A real run prunes first.\n")
+                    if data.get("dry_run"):
+                        handle.write("\nCache after is measured and unchanged; packages evicted is the projection.\n")
+                    elif data.get("prune_steps") and not evicted and not over:
+                        handle.write("\nBudget met by initial prune; no packages cleaned.\n")
         PY
 
         exit $status

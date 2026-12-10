@@ -21,6 +21,14 @@ DEFAULT_TIMEOUT = 900.0
 """Generous by design. A `uv cache clean` may block on the cache lock behind a long `uv sync`."""
 
 _UNRECOGNIZED = re.compile(r"unrecognized subcommand|unexpected argument|invalid value", re.I)
+_CACHEDIR_TAG_ERROR = re.compile(
+    r"cachedir\.tag|invalid cache(?: directory)? tag|cache tag", re.I
+)
+
+
+def is_cachedir_tag_error(detail: str) -> bool:
+    """True when a uv error message refers to a missing or invalid CACHEDIR.TAG."""
+    return bool(_CACHEDIR_TAG_ERROR.search(detail))
 
 
 class UvError(Exception):
@@ -104,7 +112,10 @@ class Uv:
     ) -> "Uv":
         candidate = executable or os.environ.get("UVCW_UV") or "uv"
         found = shutil.which(candidate)
-        if found is None and os.path.sep in candidate and os.path.exists(candidate):
+        has_sep = os.path.sep in candidate or (
+            os.path.altsep is not None and os.path.altsep in candidate
+        )
+        if found is None and has_sep and os.path.isfile(candidate):
             found = candidate
         if found is None:
             raise UvNotFound(
@@ -172,7 +183,11 @@ class Uv:
         return self.run("--version").stdout.strip()
 
     def resolve_cache_dir(self) -> Path:
-        return Path(self.run("cache", "dir").stdout.strip())
+        lines = [line.strip() for line in self.run("cache", "dir").stdout.splitlines()]
+        non_empty = [line for line in lines if line]
+        if not non_empty:
+            raise UvFailed(self._argv(["cache", "dir"]), 0, "uv cache dir returned empty output")
+        return Path(non_empty[-1])
 
     def cache_size(self) -> Optional[int]:
         """Bytes as uv measures them, or None when this uv predates `uv cache size`."""
