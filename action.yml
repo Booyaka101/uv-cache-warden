@@ -153,7 +153,7 @@ runs:
           esac
           if [ "${UVCW_FAIL_OVER}" = "true" ]; then args+=(--fail-over); fi
           if [ "${UVCW_NO_PRUNE:-false}" = "true" ]; then args+=(--no-prune); fi
-          uvcw gc --json-file "${result}" "${args[@]}" || status=$?
+          uvcw gc --json-file "${result}" ${args[@]+"${args[@]}"} || status=$?
         fi
 
         if [ ! -s "${result}" ]; then
