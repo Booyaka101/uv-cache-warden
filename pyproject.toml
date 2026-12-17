@@ -38,6 +38,7 @@ Homepage = "https://github.com/Booyaka101/uv-cache-warden"
 Repository = "https://github.com/Booyaka101/uv-cache-warden"
 Issues = "https://github.com/Booyaka101/uv-cache-warden/issues"
 Changelog = "https://github.com/Booyaka101/uv-cache-warden/blob/main/CHANGELOG.md"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 uvcw = "uv_cache_warden.cli:main"
