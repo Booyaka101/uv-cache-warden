@@ -303,6 +303,10 @@ Releases go through a GitHub PR and require owner approval and green CI on the e
 
 [`docs/upstream-notes.md`](docs/upstream-notes.md) records every uv internal this tool depends on, with the verbatim source and a link, so it can be rechecked when uv changes.
 
+## Support
+
+If `uv-cache-warden` keeps your CI runners or local disk under budget, consider [sponsoring on GitHub](https://github.com/sponsors/Booyaka101).
+
 ## License
 
 MIT.
