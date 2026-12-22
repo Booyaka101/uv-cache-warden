@@ -1,0 +1,88 @@
+{
+  "title": "uv-cache-warden",
+  "repo_slug": "uv-cache-warden",
+  "category": "CI / CACHE",
+  "meta_right": "v1.2.0 · PYTHON · MIT",
+  "tagline": "Enforce a size budget on uv's package cache with prune-first LRU eviction through uv itself.",
+  "schematic": "radar",
+  "status": "ok",
+  "metrics": [
+    ["VERSION", "v1.2.0"],
+    ["PYTHON", "3.9-3.14, 0 deps"],
+    ["DELETIONS", "uv CLI only"],
+    ["PLATFORMS", "Linux / macOS / Win"]
+  ],
+  "buttons": [
+    {"label": "INSTALL VIA UV", "primary": true},
+    {"label": "RELEASE v1.2.0"},
+    {"label": "GITHUB ACTION"}
+  ],
+  "pipeline": [
+    {
+      "title": "Discover",
+      "lines": ["uv cache dir", "check buckets & tag"]
+    },
+    {
+      "title": "Measure",
+      "lines": ["diskus-exact walk", "match uv cache size"]
+    },
+    {
+      "title": "Prune",
+      "lines": ["uv cache prune", "re-measure & rescan"]
+    },
+    {
+      "title": "Evict LRU",
+      "accent": true,
+      "lines": ["coldest first", "uv cache clean <pkg>"]
+    },
+    {
+      "title": "Verify",
+      "lines": ["up to 3 rounds", "exact reclaimed size"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "README DRY-RUN EXAMPLE / 307.5 MiB",
+    "rows": [
+      {
+        "label": "Cache before (measured)",
+        "pct": 1.0,
+        "value": "307.5 MiB (31 pkgs)",
+        "tone": "neutral"
+      },
+      {
+        "label": "Budget (--max-size 200MB)",
+        "pct": 0.62,
+        "value": "190.7 MiB target",
+        "tone": "accent"
+      },
+      {
+        "label": "Projected after gc",
+        "pct": 0.49,
+        "value": "150.8 MiB (11 cold)",
+        "tone": "forest"
+      },
+      {
+        "label": "uv cache size parity",
+        "pct": 1.0,
+        "value": "0.00% delta (exact)",
+        "tone": "forest"
+      }
+    ]
+  },
+  "demo": {
+    "title": "uv-cache-warden · bash",
+    "lines": [
+      {"kind": "cmd", "text": "uvcw --version"},
+      {"kind": "out", "text": "uvcw 1.2.0"},
+      {"kind": "cmd", "text": "uvcw gc --max-size 416768 --fail-over"},
+      {"kind": "dim", "text": "Pruning cache at: .venv/docs-run/cache"},
+      {"kind": "out", "text": "Removed 1 file (64.0KiB)"},
+      {"kind": "accent", "text": "Budget met by initial prune; no packages cleaned."},
+      {"kind": "ok", "text": "uv cache prune reclaimed 64.0 KiB; cache now 407.0 KiB."}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "uv-cache-warden"
+  }
+}
