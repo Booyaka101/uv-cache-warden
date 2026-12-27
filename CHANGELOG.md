@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-27
+
+### Changed
+
+- Ported `uvcw` from Python to a pure Rust crate (`edition = "2021"`, MSRV `1.87`, MIT) shipping
+  single static binaries (`uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-macos-aarch64`) with
+  `SHA256SUMS.txt` on GitHub Releases. The legacy PyPI package stays frozen at `1.2.0`.
+- Preserved byte-for-byte cache accounting parity (`disk_bytes`, `physical_bytes`, `reclaim_bytes`,
+  `CACHEDIR.TAG` checks, prune-first LRU eviction, `--keep` glob matching, and JSON schema v1).
+- Updated the composite GitHub Action to download and SHA256-verify release binaries (with
+  `version: local` building via `cargo build --release --locked` and `1.x` pins falling back to
+  frozen PyPI releases).
+- Replaced Python CI/PyPI publish workflows with cross-platform Rust CI (`ubuntu-latest`,
+  `macos-latest`, `windows-latest`) and `.github/workflows/release.yml`.
+
 ## [1.2.0] - 2026-12-10
 
 ### Added
@@ -181,6 +196,7 @@ First release.
   previously printed the projection and stopped, which read as success even while `--fail-over`
   was exiting 2.
 
+[2.0.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.0.3
