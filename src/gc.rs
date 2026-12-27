@@ -377,7 +377,6 @@ pub struct RunOptions<'a> {
     pub dry_run: bool,
     pub prune: bool,
     pub style: &'a Style,
-    pub emit_header: bool,
 }
 
 pub fn run(

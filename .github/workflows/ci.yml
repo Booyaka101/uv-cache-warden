@@ -57,10 +57,26 @@ jobs:
           version: local
 
       - name: Report
+        id: report
         uses: ./
         with:
           mode: report
           version: local
+
+      - name: Verify reconciliation parity
+        shell: bash
+        env:
+          REPORT_JSON: ${{ steps.report.outputs.json-path }}
+        run: |
+          set -euo pipefail
+          py=""
+          for c in python3 python; do
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then
+              py="$c"
+              break
+            fi
+          done
+          "${py}" -c "import json, os; d=json.load(open(os.environ['REPORT_JSON'], encoding='utf-8')); assert d['reconciliation_delta'] is not None and d['reconciliation_delta'] <= 0.02, d; print('reconciliation_delta=', d['reconciliation_delta'])"
 
       - name: Dry run
         uses: ./

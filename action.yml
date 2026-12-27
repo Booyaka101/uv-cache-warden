@@ -123,9 +123,9 @@ runs:
             case "${tag}" in v*) ;; *) tag="v${tag}" ;; esac
             base_url="https://github.com/Booyaka101/uv-cache-warden/releases/download/${tag}"
           fi
-          curl -fsSL "${base_url}/${asset}" -o "${dest}"
-          curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${bindir}/SHA256SUMS.txt"
-          expected="$(grep " ${asset}\$" "${bindir}/SHA256SUMS.txt" | awk '{print $1}')"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${asset}" -o "${dest}"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${bindir}/SHA256SUMS.txt"
+          expected="$(awk -v f="${asset}" '{sub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == f) print $1}' "${bindir}/SHA256SUMS.txt" | head -n1)"
           if [ -z "${expected}" ]; then
             echo "::error::${asset} not found in SHA256SUMS.txt"
             exit 1

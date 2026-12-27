@@ -269,7 +269,6 @@ fn dispatch(cmd: Command) -> Result<i32, String> {
                 dry_run,
                 prune: !no_prune,
                 style: &style,
-                emit_header: !json,
             };
             let header_cb = |text: &str| {
                 let mut out = io::stdout().lock();

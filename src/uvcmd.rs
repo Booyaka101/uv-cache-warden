@@ -176,12 +176,12 @@ impl Uv {
         let out_handle = thread::spawn(move || pump(stdout, false));
         let err_handle = thread::spawn(move || pump(stderr, echo));
 
-        let deadline = Instant::now() + Duration::from_secs_f64(self.timeout);
+        let deadline = Instant::now().checked_add(Duration::from_secs_f64(self.timeout));
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(UvError::Timeout {
@@ -295,4 +295,23 @@ fn pump<R: std::io::Read>(stream: Option<R>, echo_stderr: bool) -> String {
 
 fn is_noise(line: &str) -> bool {
     line.contains("is experimental and may change without warning")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_validation_bounds() {
+        assert!(validate_timeout(0.0).is_err());
+        assert!(validate_timeout(-5.0).is_err());
+        assert!(validate_timeout(f64::NAN).is_err());
+        assert!(validate_timeout(f64::INFINITY).is_err());
+        assert!(validate_timeout(9_223_372_037.0).is_err());
+        assert_eq!(validate_timeout(900.0).unwrap(), 900.0);
+        assert!(is_cachedir_tag_error(
+            "error: Cache directory missing CACHEDIR.TAG"
+        ));
+        assert!(!is_cachedir_tag_error("error: permission denied"));
+    }
 }
