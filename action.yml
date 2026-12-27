@@ -48,9 +48,10 @@ inputs:
   version:
     description: >-
       Version of uv-cache-warden to install. Empty installs the latest release; "local"
-      installs from this checkout, which is how the repository tests its own action.
+      builds from this checkout, which is how the repository tests its own action.
+      Pins starting with 1. fall back to the frozen PyPI package.
     required: false
-    default: "1.2.0"
+    default: "2.0.0"
   summary:
     description: Write a job summary.
     required: false
@@ -85,32 +86,61 @@ runs:
         UVCW_INSTALL_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        install_args=(--quiet --no-cache)
-        case "${UVCW_INSTALL_VERSION}" in
-          "")      spec="uv-cache-warden" ;;
-          local)   spec="${GITHUB_ACTION_PATH}"; install_args+=(--reinstall) ;;
-          *)       spec="uv-cache-warden==${UVCW_INSTALL_VERSION}" ;;
+        bindir="${RUNNER_TEMP}/uvcw-bin"
+        mkdir -p "${bindir}"
+        case "${RUNNER_OS:-Linux}" in
+          Windows) asset="uvcw.exe"; dest="${bindir}/uvcw.exe" ;;
+          macOS)   asset="uvcw-macos-aarch64"; dest="${bindir}/uvcw" ;;
+          *)       asset="uvcw-linux-x86_64"; dest="${bindir}/uvcw" ;;
         esac
-        if command -v uv >/dev/null 2>&1; then
-          uv tool install "${install_args[@]}" "${spec}"
-          # `uv tool install` does not put its bin directory on PATH for us.
-          bindir="$(uv tool dir --bin 2>/dev/null | tr -d '\r' || true)"
-          echo "${bindir:-$HOME/.local/bin}" >> "${GITHUB_PATH}"
-        elif command -v pipx >/dev/null 2>&1; then
-          pipx install "${spec}"
-        else
-          py=""
-          for c in python3 python; do
-            if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then
-              py="$c"
-              break
-            fi
-          done
-          if [ -z "${py}" ]; then
-            echo "::error::no runnable python3 or python found on PATH"
+
+        if [ "${UVCW_INSTALL_VERSION}" = "local" ]; then
+          cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
+          if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
+            cp "${GITHUB_ACTION_PATH}/target/release/uvcw.exe" "${dest}"
+          else
+            cp "${GITHUB_ACTION_PATH}/target/release/uvcw" "${dest}"
+            chmod +x "${dest}"
+          fi
+          echo "${bindir}" >> "${GITHUB_PATH}"
+        elif [[ "${UVCW_INSTALL_VERSION}" =~ ^v?1\. ]]; then
+          spec="uv-cache-warden==${UVCW_INSTALL_VERSION#v}"
+          if command -v uv >/dev/null 2>&1; then
+            uv tool install --quiet --no-cache "${spec}"
+            uv_bindir="$(uv tool dir --bin 2>/dev/null | tr -d '\r' || true)"
+            echo "${uv_bindir:-$HOME/.local/bin}" >> "${GITHUB_PATH}"
+          elif command -v pipx >/dev/null 2>&1; then
+            pipx install "${spec}"
+          else
+            echo "::error::legacy PyPI 1.x fallback requires uv or pipx"
             exit 1
           fi
-          "${py}" -m pip install --disable-pip-version-check --quiet "${spec}"
+        else
+          if [ -z "${UVCW_INSTALL_VERSION}" ]; then
+            base_url="https://github.com/Booyaka101/uv-cache-warden/releases/latest/download"
+          else
+            tag="${UVCW_INSTALL_VERSION}"
+            case "${tag}" in v*) ;; *) tag="v${tag}" ;; esac
+            base_url="https://github.com/Booyaka101/uv-cache-warden/releases/download/${tag}"
+          fi
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${asset}" -o "${dest}"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${bindir}/SHA256SUMS.txt"
+          expected="$(awk -v f="${asset}" '{sub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == f) print $1}' "${bindir}/SHA256SUMS.txt" | head -n1)"
+          if [ -z "${expected}" ]; then
+            echo "::error::${asset} not found in SHA256SUMS.txt"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${dest}" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "${dest}" | awk '{print $1}')"
+          fi
+          if [ "${actual}" != "${expected}" ]; then
+            echo "::error::checksum mismatch for ${asset}: expected ${expected}, got ${actual}"
+            exit 1
+          fi
+          chmod +x "${dest}" || true
+          echo "${bindir}" >> "${GITHUB_PATH}"
         fi
 
     - name: Run uv-cache-warden

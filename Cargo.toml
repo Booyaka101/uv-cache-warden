@@ -1,0 +1,44 @@
+[package]
+name = "uv-cache-warden"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Enforce a size budget on Astral uv's package cache, with LRU eviction through uv itself."
+authors = ["Christo Bosch <cbosch101@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/Booyaka101/uv-cache-warden"
+homepage = "https://github.com/Booyaka101/uv-cache-warden"
+readme = "README.md"
+keywords = ["uv", "cache", "python", "packaging", "ci"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "uv_cache_warden"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uvcw"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+fs2 = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+which = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

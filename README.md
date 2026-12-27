@@ -24,7 +24,9 @@
   <a href="#quick-start">Quick Start</a>&nbsp;&middot;&nbsp;<a href="#pipeline">Pipeline</a>&nbsp;&middot;&nbsp;<a href="#github-action">GitHub Action</a>&nbsp;&middot;&nbsp;<a href="#telemetry">Telemetry</a>&nbsp;&middot;&nbsp;<a href="#reference">Reference</a>
 </p>
 
-Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction through uv itself. Dependency-free Python CLI (`uvcw`) plus a GitHub Action. Version 1.2.0 adds uv 0.14 `CACHEDIR.TAG` readiness checks, `--keep` glob patterns, `uvcw report --buckets`, and cross-platform Action `mode: doctor` alongside prune-first LRU eviction.
+Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction through uv itself. Single static Rust binary (`uvcw`) plus a GitHub Action. Version 2.0.0 ports the CLI from Python to pure Rust with byte-for-byte accounting parity against `1.2.0`, keeping `CACHEDIR.TAG` readiness checks, `--keep` glob patterns, `uvcw report --buckets`, and cross-platform Action `mode: doctor`.
+
+> **PyPI freeze:** The legacy Python package on PyPI stays frozen at `1.2.0`. Version `2.0.0` and newer ship exclusively as prebuilt Rust binaries (`uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-macos-aarch64`) on [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) with `SHA256SUMS.txt`.
 
 <table>
   <tr>
@@ -55,21 +57,21 @@ Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with 
 
 ## Quick Start
 
-Install as a uv tool (Python 3.9 or newer, no runtime dependencies):
+Download the single static binary for your platform from [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) (`uvcw.exe`, `uvcw-linux-x86_64`, or `uvcw-macos-aarch64`), verify it against `SHA256SUMS.txt`, and place it on `PATH`.
+
+Or build from source with Rust 1.87 or newer:
 
 ```console
-$ uv tool install uv-cache-warden
+$ cargo install --git https://github.com/Booyaka101/uv-cache-warden --locked
 $ uvcw --version
-uvcw 1.2.0
+uvcw 2.0.0
 ```
 
-Or run it without installing:
+Legacy Python `1.2.0` remains available on PyPI (frozen, no further Python releases):
 
 ```console
-$ uvx uv-cache-warden report
+$ uv tool install uv-cache-warden==1.2.0
 ```
-
-`pip install uv-cache-warden` and `pipx install uv-cache-warden` work too.
 
 Core workflow:
 
@@ -149,7 +151,7 @@ Inputs: `max-size`, `min-free`, `min-age`, `keep` (comma-separated names or glob
 
 Outputs: `size-before`, `size-after`, `reclaimed`, `evicted`, `over-budget`, `json-path`. Their names and types are unchanged. The default summary includes each prune stage and its measured result, `bound_by`, and shortfall details when still over budget; dry-run summaries distinguish measured cache size from conditional package projections.
 
-`version: local` installs from the checkout instead of PyPI, which is how this repository tests its own action.
+`version: local` builds from the checkout instead of downloading a release binary, which is how this repository tests its own action. Pins starting with `1.` fall back to the frozen `1.2.0` PyPI package.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
@@ -333,7 +335,7 @@ When mounting a shared uv cache volume across builds or maintenance containers, 
 ```dockerfile
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked && \
-    uvx uv-cache-warden gc --cache-dir /root/.cache/uv --max-size 8GB --min-age 7d
+    uvcw gc --cache-dir /root/.cache/uv --max-size 8GB --min-age 7d
 ```
 
 </details>
@@ -387,7 +389,7 @@ Package attribution comes from uv's own layout. `wheels-*/<kind>/<package>/`, `s
 <details>
 <summary><strong>Limitations</strong></summary>
 
-- **Source distributions from a URL, a local path or Git are not attributed.** uv identifies those by reading a msgpack blob inside the entry, and uvcw is stdlib-only. Their bytes land in `unattributed`, which only `uv cache prune` can reclaim. Wheels from an alternate index *are* attributed, because the index layout still puts the package name in the path.
+- **Source distributions from a URL, a local path or Git are not attributed.** uv identifies those by reading a msgpack blob inside the entry, and uvcw avoids msgpack parsing. Their bytes land in `unattributed`, which only `uv cache prune` can reclaim. Wheels from an alternate index *are* attributed, because the index layout still puts the package name in the path.
 - **An archive referenced by two packages is charged to neither.** `uv cache clean <pkg>` only frees it once every referrer is gone, so attributing it to one of them would promise bytes uvcw cannot deliver.
 - **Managed Python interpreters (`python-v*`) and the vulnerability database (`osv-v*`) are never evicted.** They count toward the total and are reported separately as `protected`.
 - **Recency ignores the simple-index bucket.** `uv lock` revalidates `simple-*` metadata for every package it resolves, so those files are freshly written even for a package nobody has installed in months. Their bytes count toward a package's size; their timestamps do not move its clock.
@@ -407,18 +409,15 @@ Package attribution comes from uv's own layout. `wheels-*/<kind>/<package>/`, `s
 ```console
 $ git clone https://github.com/Booyaka101/uv-cache-warden
 $ cd uv-cache-warden
-$ python -m pip install -e ".[dev]"
-$ python -m pytest -q                 # unit and Action-output tests, no network
-$ python -m pytest -q -m integration  # uv 0.13.13 on PATH and PyPI access
-$ python -m build
-$ python -m twine check dist/*
+$ cargo fmt --check
+$ cargo clippy --all-targets -- -D warnings
+$ cargo test --locked
+$ cargo build --release --locked
 ```
 
-The unit tests build synthetic cache trees matching `crates/uv-cache/src/lib.rs` and use a recording fake in place of the uv wrapper. The fake lives in `tests/conftest.py` and nothing under `src/` imports it.
+The Rust tests build synthetic cache trees matching `crates/uv-cache/src/lib.rs` in temporary directories. CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and the composite Action's `version: local` smoke suite against real `uv 0.13.13` across Ubuntu, macOS, and Windows.
 
-Integration checks install tiny real packages into isolated caches, exercise native obsolete-bucket pruning, preserve packages for offline reinstall, and run the composite Action's actual shell steps on POSIX. Subprocess failures fail tests rather than turning them into skips. CI covers Linux, macOS and Windows; Windows skips the POSIX-only Action-shell and symlink-validation cases.
-
-Releases go through a GitHub PR and require owner approval and green CI on the exact release commit. Publish the PyPI artifacts and verify registry availability before creating the versioned release and updating the floating Action `v1` tag.
+Releases go through a GitHub PR and require owner approval and green CI on the exact release commit. Tagging `v2.x.y` triggers `.github/workflows/release.yml` to build `uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-macos-aarch64`, and `SHA256SUMS.txt` and attach them to the GitHub Release; PyPI stays frozen at `1.2.0`.
 
 [`docs/upstream-notes.md`](docs/upstream-notes.md) records every uv internal this tool depends on, with the verbatim source and a link, so it can be rechecked when uv changes.
 

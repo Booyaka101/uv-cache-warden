@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bin: target/release/uvcw.exe
+            asset: uvcw.exe
+          - os: ubuntu-latest
+            bin: target/release/uvcw
+            asset: uvcw-linux-x86_64
+          - os: macos-latest
+            bin: target/release/uvcw
+            asset: uvcw-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+            if [ "$tag" != "$version" ]; then
+              echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+          fi
+      - run: cargo build --release --locked
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin
+          cp "${{ matrix.bin }}" "dist-bin/${{ matrix.asset }}"
+          chmod +x "dist-bin/${{ matrix.asset }}" || true
+          "./dist-bin/${{ matrix.asset }}" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-bin/${{ matrix.asset }}
+
+  publish:
+    name: Attach binaries to the GitHub release
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum uvcw.exe uvcw-linux-x86_64 uvcw-macos-aarch64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
