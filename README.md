@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="INSTALL VIA UV" src=".github/assets/btn-1-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/uv-cache-warden/releases/tag/v1.2.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="RELEASE v1.2.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
+  <a href="https://github.com/Booyaka101/uv-cache-warden/releases/tag/v2.0.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="RELEASE v2.0.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
   <a href="#github-action"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="GITHUB ACTION" src=".github/assets/btn-3-light.svg" height="34" /></picture></a>
 </p>
 

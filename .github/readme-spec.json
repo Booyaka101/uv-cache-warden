@@ -2,19 +2,19 @@
   "title": "uv-cache-warden",
   "repo_slug": "uv-cache-warden",
   "category": "CI / CACHE",
-  "meta_right": "v1.2.0 · PYTHON · MIT",
+  "meta_right": "v2.0.0 · PYTHON · MIT",
   "tagline": "Enforce a size budget on uv's package cache with prune-first LRU eviction through uv itself.",
   "schematic": "radar",
   "status": "ok",
   "metrics": [
-    ["VERSION", "v1.2.0"],
+    ["VERSION", "v2.0.0"],
     ["PYTHON", "3.9-3.14, 0 deps"],
     ["DELETIONS", "uv CLI only"],
     ["PLATFORMS", "Linux / macOS / Win"]
   ],
   "buttons": [
     {"label": "INSTALL VIA UV", "primary": true},
-    {"label": "RELEASE v1.2.0"},
+    {"label": "RELEASE v2.0.0"},
     {"label": "GITHUB ACTION"}
   ],
   "pipeline": [
