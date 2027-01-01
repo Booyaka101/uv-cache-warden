@@ -2,19 +2,19 @@
   "title": "uv-cache-warden",
   "repo_slug": "uv-cache-warden",
   "category": "CI / CACHE",
-  "meta_right": "v2.0.0 · PYTHON · MIT",
+  "meta_right": "v2.1.0 · RUST · MIT",
   "tagline": "Enforce a size budget on uv's package cache with prune-first LRU eviction through uv itself.",
   "schematic": "radar",
   "status": "ok",
   "metrics": [
-    ["VERSION", "v2.0.0"],
-    ["PYTHON", "3.9-3.14, 0 deps"],
+    ["VERSION", "v2.1.0"],
+    ["BINARY", "Static Rust (5 targets)"],
     ["DELETIONS", "uv CLI only"],
     ["PLATFORMS", "Linux / macOS / Win"]
   ],
   "buttons": [
     {"label": "INSTALL VIA UV", "primary": true},
-    {"label": "RELEASE v2.0.0"},
+    {"label": "RELEASE v2.1.0"},
     {"label": "GITHUB ACTION"}
   ],
   "pipeline": [
@@ -37,7 +37,7 @@
     },
     {
       "title": "Verify",
-      "lines": ["up to 3 rounds", "exact reclaimed size"]
+      "lines": ["up to 10 rounds", "exact reclaimed size"]
     }
   ],
   "telemetry_chart": {
@@ -73,7 +73,7 @@
     "title": "uv-cache-warden · bash",
     "lines": [
       {"kind": "cmd", "text": "uvcw --version"},
-      {"kind": "out", "text": "uvcw 1.2.0"},
+      {"kind": "out", "text": "uvcw 2.1.0"},
       {"kind": "cmd", "text": "uvcw gc --max-size 416768 --fail-over"},
       {"kind": "dim", "text": "Pruning cache at: .venv/docs-run/cache"},
       {"kind": "out", "text": "Removed 1 file (64.0KiB)"},

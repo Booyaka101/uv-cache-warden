@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="INSTALL VIA UV" src=".github/assets/btn-1-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/uv-cache-warden/releases/tag/v2.0.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="RELEASE v2.0.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
+  <a href="https://github.com/Booyaka101/uv-cache-warden/releases/tag/v2.1.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="RELEASE v2.1.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;
   <a href="#github-action"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="GITHUB ACTION" src=".github/assets/btn-3-light.svg" height="34" /></picture></a>
 </p>
 
@@ -24,9 +24,9 @@
   <a href="#quick-start">Quick Start</a>&nbsp;&middot;&nbsp;<a href="#pipeline">Pipeline</a>&nbsp;&middot;&nbsp;<a href="#github-action">GitHub Action</a>&nbsp;&middot;&nbsp;<a href="#telemetry">Telemetry</a>&nbsp;&middot;&nbsp;<a href="#reference">Reference</a>
 </p>
 
-Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction through uv itself. Single static Rust binary (`uvcw`) plus a GitHub Action. Version 2.0.0 ports the CLI from Python to pure Rust with byte-for-byte accounting parity against `1.2.0`, keeping `CACHEDIR.TAG` readiness checks, `--keep` glob patterns, `uvcw report --buckets`, and cross-platform Action `mode: doctor`.
+Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with least-recently-used eviction through uv itself. Single static Rust binary (`uvcw`) plus a GitHub Action. Version 2.1.0 closes the v2.0.0 Rust port regressions, adds static musl Linux (`x86_64` and `aarch64`) and Intel macOS binaries, handles `files-v0` CAS eviction rounds, and improves cross-OS doctor diagnostics.
 
-> **PyPI freeze:** The legacy Python package on PyPI stays frozen at `1.2.0`. Version `2.0.0` and newer ship exclusively as prebuilt Rust binaries (`uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-macos-aarch64`) on [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) with `SHA256SUMS.txt`.
+> **PyPI freeze:** The legacy Python package on PyPI stays frozen at `1.2.0`. Version `2.0.0` and newer ship exclusively as prebuilt Rust binaries (`uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-linux-aarch64`, `uvcw-macos-aarch64`, `uvcw-macos-x86_64`) on [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) with `SHA256SUMS.txt`.
 
 <table>
   <tr>
@@ -57,14 +57,14 @@ Keep [uv](https://docs.astral.sh/uv/)'s package cache under a size budget, with 
 
 ## Quick Start
 
-Download the single static binary for your platform from [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) (`uvcw.exe`, `uvcw-linux-x86_64`, or `uvcw-macos-aarch64`), verify it against `SHA256SUMS.txt`, and place it on `PATH`.
+Download the single static binary for your platform from [GitHub Releases](https://github.com/Booyaka101/uv-cache-warden/releases) (`uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-linux-aarch64`, `uvcw-macos-aarch64`, or `uvcw-macos-x86_64`), verify it against `SHA256SUMS.txt`, and place it on `PATH`.
 
 Or build from source with Rust 1.87 or newer:
 
 ```console
 $ cargo install --git https://github.com/Booyaka101/uv-cache-warden --locked
 $ uvcw --version
-uvcw 2.0.0
+uvcw 2.1.0
 ```
 
 Legacy Python `1.2.0` remains available on PyPI (frozen, no further Python releases):
@@ -247,7 +247,7 @@ dry run: nothing was removed. Projected 307.5 MiB -> 150.8 MiB (budget 190.7 MiB
 A real run prunes first; projected package evictions may disappear.
 ```
 
-Drop `--dry-run` and it runs `uv cache prune` first, re-measures, reloads the bucket layout and rescans attribution. If that meets the budget, no package is cleaned. Otherwise it cleans eligible packages oldest-first, re-measures for up to three rounds, and prunes once more only if at least one clean succeeded. The `Removed ...` and `Pruning cache at:` lines come from uv itself, streamed through so a wait on the cache lock is visible.
+Drop `--dry-run` and it runs `uv cache prune` first, re-measures, reloads the bucket layout and rescans attribution. If that meets the budget, no package is cleaned. Otherwise it cleans eligible packages oldest-first, re-measures for up to ten rounds (running an intermediate prune if a clean leaves size unchanged due to `files-v0` CAS hardlinks), and runs a final prune only if a clean happened after the last prune. The `Removed ...` and `Pruning cache at:` lines come from uv itself, streamed through so a wait on the cache lock is visible.
 
 This captured run (uv 0.13.1) used an isolated cache containing `idna==3.7` and `mdurl==0.1.2`, plus a 64 KiB obsolete-bucket test fixture. Selected output, also shown in the screenshot above:
 
@@ -263,7 +263,7 @@ Both packages remained cached and `uv pip install --offline --reinstall idna==3.
 
 `--json` and `--json-file` retain the existing fields and add:
 
-- `prune_steps`: attempted stages, each with `stage` (`initial` or `final`), `ok`, `detail`, and measured `size_after_bytes`. No attempted prune means `[]`.
+- `prune_steps`: attempted stages, each with `stage` (`initial`, `intermediate`, or `final`), `ok`, `detail`, and measured `size_after_bytes`. No attempted prune means `[]`.
 - `eviction_projection_conditional`: true for an over-budget dry run with pruning enabled. `size_after_bytes` remains the unchanged measurement; `evicted` and `over_budget` describe the package projection as before. `--no-prune` skips both stages and makes that projection unconditional on pruning.
 
 `pruned` means at least one prune succeeded. `prune_detail` aggregates stage-labelled failures. A returned nonzero prune exit can still have removed data, so warden re-measures and refreshes before selecting packages. A timeout or missing executable stops the run immediately with exit 1, without further mutation.
@@ -359,7 +359,7 @@ Package names use uv's normalization: case is ignored and runs of `.`, `_` and `
 
 Sizes accept `10GB`, `4GiB`, `500MiB` or a bare byte count; decimal units are powers of 1000 and binary units powers of 1024. Durations accept `s`, `m`, `h`, `d`, `w`.
 
-Exit codes: `0` success, `1` uvcw could not do its job (bad arguments, invalid flags, no `uv`, no cache, or a failed `doctor` check), `2` still over budget and `--fail-over` was given (reserved exclusively for `--fail-over`). A package uv refuses to clean is logged, skipped and named in the summary; it does not change the exit code, so use `--fail-over` if you need CI to notice.
+Exit codes: `0` success, `1` uvcw could not do its job (bad arguments, invalid flags, no `uv`, no cache, or a failed `doctor` check), `2` still over budget and `--fail-over` was given (reserved exclusively for `--fail-over`), `130` interrupted by `SIGINT` / Ctrl+C (`143` for `SIGTERM`). A package uv refuses to clean is logged, skipped and named in the summary; it does not change the exit code, so use `--fail-over` if you need CI to notice.
 
 The cache directory is found by running `uv cache dir`. An ordinary command failure falls back to `$UV_CACHE_DIR`, `$XDG_CACHE_HOME/uv`, `~/.cache/uv` and `%LOCALAPPDATA%\uv\cache`, in that order. A timeout or missing executable stops the command instead. Initial discovery refuses a directory containing no recognisable uv bucket, your home directory and a filesystem root. After uv mutates an already-validated cache, refreshing its inventory permits no remaining buckets; any remaining files still count toward the budget.
 
@@ -395,7 +395,7 @@ Package attribution comes from uv's own layout. `wheels-*/<kind>/<package>/`, `s
 - **Recency ignores the simple-index bucket.** `uv lock` revalidates `simple-*` metadata for every package it resolves, so those files are freshly written even for a package nobody has installed in months. Their bytes count toward a package's size; their timestamps do not move its clock.
 - **LRU degrades to write order where access times are not tracked.** Windows disables NTFS last-access updates by default and Linux mounts are commonly `noatime`; `uvcw doctor` and `uvcw gc` both say so when it applies. `last_used` is `max(atime, mtime)`, so it degrades to first-write rather than to nonsense.
 - **Strict LRU can evict a lot to reach a little.** Eviction is oldest-first by design, so if the one package standing between you and the budget is also the newest, everything older goes first. The header says how many of your packages that is, and `--dry-run` shows the list before anything happens.
-- **Projection is not measurement.** Evicting a package whose bytes are hardlinked to bytes that survive frees less than expected, so `gc` re-measures with `uv cache size` and runs the analysis again (up to three rounds) if it is still over. The printed `reclaimed` figure is always measured, never projected.
+- **Projection is not measurement.** Evicting a package whose bytes are hardlinked to bytes that survive frees less than expected, so `gc` re-measures with `uv cache size`, runs an intermediate prune if a `files-v0` CAS clean left bytes unfreed, and runs the analysis again (up to ten rounds) if it is still over. The printed `reclaimed` figure is always measured, never projected.
 - **`--keep` and `--min-age` protect package cleaning, not native pruning.** uv may remove obsolete buckets, unused archives, cached environments and temporary build environments even when a related package is kept. Cached environments are recreated as needed. Use `--no-prune` to skip both native pruning stages.
 - **Cleaning can require downloads and rebuilds later.** Native pruning preserves referenced wheel artifacts but removes cached environments. Package cleaning removes all cached versions of that package. Hardlinked installations can retain physical disk blocks after cache entries disappear, so a cache-size reduction is not a guarantee of equal filesystem free space. Symlink-mode environments have uv's native cache-removal limitations.
 - **On a uv too old for `uv cache size`, totals come from our own walk** and there is nothing to cross-check them against. `doctor` warns when that happens.
@@ -417,7 +417,7 @@ $ cargo build --release --locked
 
 The Rust tests build synthetic cache trees matching `crates/uv-cache/src/lib.rs` in temporary directories. CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and the composite Action's `version: local` smoke suite against real `uv 0.13.13` across Ubuntu, macOS, and Windows.
 
-Releases go through a GitHub PR and require owner approval and green CI on the exact release commit. Tagging `v2.x.y` triggers `.github/workflows/release.yml` to build `uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-macos-aarch64`, and `SHA256SUMS.txt` and attach them to the GitHub Release; PyPI stays frozen at `1.2.0`.
+Releases go through a GitHub PR and require owner approval and green CI on the exact release commit. Tagging `v2.x.y` triggers `.github/workflows/release.yml` to build `uvcw.exe`, `uvcw-linux-x86_64`, `uvcw-linux-aarch64`, `uvcw-macos-aarch64`, `uvcw-macos-x86_64`, and `SHA256SUMS.txt` and attach them to the GitHub Release; PyPI stays frozen at `1.2.0`.
 
 [`docs/upstream-notes.md`](docs/upstream-notes.md) records every uv internal this tool depends on, with the verbatim source and a link, so it can be rechecked when uv changes.
 
