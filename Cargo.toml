@@ -1,6 +1,6 @@
 [package]
 name = "uv-cache-warden"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Enforce a size budget on Astral uv's package cache, with LRU eviction through uv itself."
@@ -28,6 +28,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.14"
 which = "7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

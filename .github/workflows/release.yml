@@ -16,18 +16,45 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            bin: target/release/uvcw.exe
+            target: x86_64-pc-windows-msvc
+            bin: target/x86_64-pc-windows-msvc/release/uvcw.exe
             asset: uvcw.exe
+            rustflags: "-C target-feature=+crt-static"
+            musl: false
           - os: ubuntu-latest
-            bin: target/release/uvcw
+            target: x86_64-unknown-linux-musl
+            bin: target/x86_64-unknown-linux-musl/release/uvcw
             asset: uvcw-linux-x86_64
+            rustflags: ""
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: target/aarch64-unknown-linux-musl/release/uvcw
+            asset: uvcw-linux-aarch64
+            rustflags: ""
+            musl: true
           - os: macos-latest
-            bin: target/release/uvcw
+            target: aarch64-apple-darwin
+            bin: target/aarch64-apple-darwin/release/uvcw
             asset: uvcw-macos-aarch64
+            rustflags: ""
+            musl: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin: target/x86_64-apple-darwin/release/uvcw
+            asset: uvcw-macos-x86_64
+            rustflags: ""
+            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl toolchain
+        if: matrix.musl
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Check tag matches Cargo.toml version
         shell: bash
         run: |
@@ -39,7 +66,10 @@ jobs:
               exit 1
             fi
           fi
-      - run: cargo build --release --locked
+      - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test binary
         shell: bash
         run: |
@@ -48,6 +78,13 @@ jobs:
           cp "${{ matrix.bin }}" "dist-bin/${{ matrix.asset }}"
           chmod +x "dist-bin/${{ matrix.asset }}" || true
           "./dist-bin/${{ matrix.asset }}" --version
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            if readelf -l "dist-bin/${{ matrix.asset }}" | grep -q "INTERP"; then
+              echo "expected static musl binary, found PT_INTERP segment"
+              exit 1
+            fi
+            file "dist-bin/${{ matrix.asset }}"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
@@ -69,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          sha256sum uvcw.exe uvcw-linux-x86_64 uvcw-macos-aarch64 > SHA256SUMS.txt
+          sha256sum uvcw.exe uvcw-linux-x86_64 uvcw-linux-aarch64 uvcw-macos-aarch64 uvcw-macos-x86_64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:

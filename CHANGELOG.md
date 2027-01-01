@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2027-01-01
+
+### Added
+
+- Static musl Linux release binaries (`uvcw-linux-x86_64`, `uvcw-linux-aarch64`), Intel macOS
+  (`uvcw-macos-x86_64`), Apple Silicon macOS (`uvcw-macos-aarch64`), and static-CRT Windows
+  (`uvcw.exe`), verified for no `PT_INTERP` segment on Linux musl builds.
+- Composite Action runner dispatch on both `RUNNER_OS` and `RUNNER_ARCH` (`X64` and `ARM64`),
+  with Action default updated to `2.1.0`.
+- `intermediate` prune stage in `gc` when a clean round succeeds without reducing cache size
+  (common with `files-v0` content-addressed caches), continuing eviction rounds once pruning
+  frees bytes and skipping a redundant `final` prune when no further cleans occur.
+- Signal/Ctrl+C handling (`SIGINT`/`SIGTERM` via `libc::sigaction` on Unix,
+  `CTRL_C`/`CTRL_BREAK`/`CTRL_CLOSE` via `SetConsoleCtrlHandler` on Windows) with a `ChildGuard`
+  that kills and reaps the active `uv` child and returns `130` (`143` for `SIGTERM`).
+- macOS `atime_policy()` detection via `libc::statfs` (`MNT_NOATIME`, `MNT_STRICTATIME`).
+
+### Fixed
+
+- Explicit `--keep` flags now override `UVCW_KEEP` instead of appending to it.
+- `--json-file` now validates effective write permission on existing targets via
+  `OpenOptions::new().write(true).open(target)` instead of checking only `readonly()`.
+- Subprocess stream `pump()` now reads raw lines with `read_until(b'\n')` and
+  `String::from_utf8_lossy` (retrying on `EINTR`) so non-UTF-8 bytes never truncate output.
+- Reader threads are always joined on timeout, wait-error, and interrupt paths.
+- `normalize_keep_pattern()` now normalizes `.`/`_` delimiters inside `[...]` character classes
+  without turning them into accidental character ranges.
+- Windows `NtfsDisableLastAccessUpdate` now decodes MS-FSA bitfield flags as hex plus human
+  meaning (bit 0 disables updates, bit 1 selects system-managed vs user-managed, bit 31 marks
+  extended flags initialized).
+- `parse_size()` trims trailing zeros and caps fractional digits at 18 so long decimal inputs
+  no longer overflow `10u128.pow()`.
+- `attribute::build()` calls `note_version()` only after verifying a valid, resolved archive
+  link so stale or dangling links do not inflate `package_versions`.
+- Refreshed stale `README.md` (`MAX_ROUNDS` = 10, 5 release assets, `intermediate` prune stage,
+  interrupt exit codes) and `.github/readme-spec.json`.
+
 ## [2.0.0] - 2026-12-27
 
 ### Changed
@@ -196,6 +233,7 @@ First release.
   previously printed the projection and stopped, which read as success even while `--fail-over`
   was exiting 2.
 
+[2.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Booyaka101/uv-cache-warden/compare/v1.0.3...v1.1.0

@@ -18,7 +18,7 @@ use crate::gc::{self, RunOptions};
 use crate::report::{self, SortOrder, DEFAULT_TOP};
 use crate::sizing::{parse_duration, parse_size};
 use crate::style::{Progress, Style};
-use crate::uvcmd::{validate_timeout, Uv, DEFAULT_TIMEOUT};
+use crate::uvcmd::{interrupt_exit_code, is_interrupted, validate_timeout, Uv, DEFAULT_TIMEOUT};
 use crate::VERSION;
 
 pub const EXIT_OK: i32 = 0;
@@ -251,13 +251,8 @@ fn dispatch(cmd: Command) -> Result<i32, String> {
                 Some(ref s) => parse_duration(s)?,
                 None => 0.0,
             };
-            let mut keep_list: Vec<String> = Vec::new();
-            for raw in keep {
-                keep_list.extend(split_env(&raw));
-            }
-            if let Ok(env_keep) = env::var("UVCW_KEEP") {
-                keep_list.extend(split_env(&env_keep));
-            }
+            let env_keep = env::var("UVCW_KEEP").ok();
+            let keep_list = resolve_keep(keep, env_keep.as_deref());
 
             let (uv, layout) = open(&common, !json)?;
             let mut progress = Progress::new(!json);
@@ -306,6 +301,9 @@ fn dispatch(cmd: Command) -> Result<i32, String> {
                 timeout,
             );
             progress.finish();
+            if is_interrupted() {
+                return Ok(interrupt_exit_code());
+            }
             let payload = diag.to_json_value();
             let text = doctor::render(&diag, &style);
             emit(json, common.json_file.as_deref(), &payload, &text)?;
@@ -345,11 +343,10 @@ fn validate_json_file(json_file: Option<&str>) -> Result<(), String> {
         ));
     }
     if target.exists() {
-        let meta = fs::metadata(target)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(target)
             .map_err(|e| format!("--json-file is not writable ({}): {e}", target.display()))?;
-        if meta.permissions().readonly() {
-            return Err(format!("--json-file is not writable: {}", target.display()));
-        }
         return Ok(());
     }
     tempfile::NamedTempFile::new_in(parent).map_err(|e| {
@@ -411,6 +408,13 @@ fn emit(json: bool, json_file: Option<&str>, payload: &Value, text: &str) -> Res
     Ok(())
 }
 
+fn resolve_keep(keep: Vec<String>, env_keep: Option<&str>) -> Vec<String> {
+    if !keep.is_empty() {
+        return keep.iter().flat_map(|raw| split_env(raw)).collect();
+    }
+    env_keep.map(split_env).unwrap_or_default()
+}
+
 fn split_env(value: &str) -> Vec<String> {
     value
         .replace(';', ",")
@@ -423,5 +427,65 @@ fn split_env(value: &str) -> Vec<String> {
 
 fn fail(message: &str) -> i32 {
     let _ = writeln!(io::stderr(), "{PROG}: error: {message}");
-    EXIT_ERROR
+    if is_interrupted() {
+        interrupt_exit_code()
+    } else {
+        EXIT_ERROR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn keep_flag_overrides_env() {
+        assert_eq!(
+            resolve_keep(vec!["numpy".to_string()], Some("torch,scipy")),
+            vec!["numpy".to_string()]
+        );
+        assert_eq!(
+            resolve_keep(vec!["numpy,pandas".to_string()], Some("torch")),
+            vec!["numpy".to_string(), "pandas".to_string()]
+        );
+        assert_eq!(
+            resolve_keep(vec![String::new()], Some("torch")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            resolve_keep(Vec::new(), Some("torch; nvidia-*")),
+            vec!["torch".to_string(), "nvidia-*".to_string()]
+        );
+        assert_eq!(resolve_keep(Vec::new(), None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn validate_json_file_checks_real_writability() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("out.json");
+        fs::write(&file, b"existing").unwrap();
+        assert!(validate_json_file(file.to_str()).is_ok());
+        assert_eq!(fs::read(&file).unwrap(), b"existing");
+
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        let is_root = cfg!(unix) && env::var("USER").as_deref() == Ok("root");
+        if !is_root {
+            assert!(validate_json_file(file.to_str()).is_err());
+        }
+        let mut restore = fs::metadata(&file).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            restore.set_mode(0o644);
+        }
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            restore.set_readonly(false);
+        }
+        let _ = fs::set_permissions(&file, restore);
+    }
 }
