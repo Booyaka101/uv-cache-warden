@@ -320,7 +320,7 @@ fn cas_interleaved_prune_continues_and_avoids_redundant_final() {
     add_pkg(&root, "pkg-b", "1.0", 6000, "arch-b");
 
     // Case 1: cleaning pkg-a leaves size at 10000 until intermediate prune drops it to 6000;
-    // round 2 cleans pkg-b (size stays 6000) and intermediate prune drops it to 1000.
+    // round 2 cleans pkg-b (size stays 6000) and intermediate prune drops it to 2000.
     let state_path = tmp.path().join("state.json");
     let uv = write_fake_uv(
         tmp.path(),

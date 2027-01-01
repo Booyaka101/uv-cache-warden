@@ -227,7 +227,7 @@ fn proc_mounts_atime_policy(path: &Path, mounts_path: &str) -> Option<String> {
     Some(format_mount_atime_policy(&dev, &point, &opts))
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn unescape_mount(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
