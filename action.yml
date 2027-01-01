@@ -88,10 +88,18 @@ runs:
         set -euo pipefail
         bindir="${RUNNER_TEMP}/uvcw-bin"
         mkdir -p "${bindir}"
-        case "${RUNNER_OS:-Linux}" in
-          Windows) asset="uvcw.exe"; dest="${bindir}/uvcw.exe" ;;
-          macOS)   asset="uvcw-macos-aarch64"; dest="${bindir}/uvcw" ;;
-          *)       asset="uvcw-linux-x86_64"; dest="${bindir}/uvcw" ;;
+        os="${RUNNER_OS:-Linux}"
+        arch="${RUNNER_ARCH:-X64}"
+        case "${os}:${arch}" in
+          Windows:*)   asset="uvcw.exe"; dest="${bindir}/uvcw.exe" ;;
+          macOS:ARM64) asset="uvcw-macos-aarch64"; dest="${bindir}/uvcw" ;;
+          macOS:X64)   asset="uvcw-macos-x86_64"; dest="${bindir}/uvcw" ;;
+          Linux:ARM64) asset="uvcw-linux-aarch64"; dest="${bindir}/uvcw" ;;
+          Linux:X64)   asset="uvcw-linux-x86_64"; dest="${bindir}/uvcw" ;;
+          *)
+            echo "::error::unsupported runner platform: ${os}/${arch}"
+            exit 1
+            ;;
         esac
 
         if [ "${UVCW_INSTALL_VERSION}" = "local" ]; then

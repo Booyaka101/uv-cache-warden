@@ -1,16 +1,161 @@
 //! Thin subprocess wrapper around the `uv` executable.
 
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 
 pub const DEFAULT_TIMEOUT: f64 = 900.0;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Acquire)
+}
+
+pub fn interrupt_exit_code() -> i32 {
+    let sig = INTERRUPTED_SIGNAL.load(Ordering::Acquire);
+    if sig > 0 && sig < 128 {
+        128 + sig
+    } else {
+        130
+    }
+}
+
+#[cfg(unix)]
+pub fn install_interrupt_handler() {
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        if INTERRUPTED.swap(true, Ordering::AcqRel) {
+            // SAFETY: second signal restores default disposition and re-raises.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+            return;
+        }
+        INTERRUPTED_SIGNAL.store(sig, Ordering::Release);
+    }
+
+    // SAFETY: handle_signal only touches lock-free atomics (and signal/raise on repeat).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(windows)]
+pub fn install_interrupt_handler() {
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+    };
+
+    unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+        if !matches!(
+            ctrl_type,
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+        ) {
+            return 0;
+        }
+        if INTERRUPTED.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        INTERRUPTED_SIGNAL.store(2, Ordering::Release);
+        if ACTIVE_CHILDREN.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ACTIVE_CHILDREN.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        1
+    }
+
+    // SAFETY: console_ctrl_handler is a static extern "system" callback matching PHANDLER_ROUTINE.
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn install_interrupt_handler() {}
+
+struct ChildGuard {
+    child: Option<Child>,
+    out_handle: Option<JoinHandle<String>>,
+    err_handle: Option<JoinHandle<String>>,
+    active: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child, out_handle: JoinHandle<String>, err_handle: JoinHandle<String>) -> Self {
+        ACTIVE_CHILDREN.fetch_add(1, Ordering::AcqRel);
+        Self {
+            child: Some(child),
+            out_handle: Some(out_handle),
+            err_handle: Some(err_handle),
+            active: true,
+        }
+    }
+
+    fn clear_active(&mut self) {
+        if self.active {
+            ACTIVE_CHILDREN.fetch_sub(1, Ordering::AcqRel);
+            self.active = false;
+        }
+    }
+
+    fn join_readers(&mut self) -> (String, String) {
+        let out = self
+            .out_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let err = self
+            .err_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (out, err)
+    }
+
+    fn reap_and_join(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.clear_active();
+        let _ = self.join_readers();
+    }
+
+    fn finish(mut self, status: ExitStatus) -> (ExitStatus, String, String) {
+        self.child = None;
+        self.clear_active();
+        let (out, err) = self.join_readers();
+        (status, out, err)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.child.is_some() || self.out_handle.is_some() || self.err_handle.is_some() {
+            self.reap_and_join();
+        } else {
+            self.clear_active();
+        }
+    }
+}
 
 pub fn is_cachedir_tag_error(detail: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -40,6 +185,9 @@ pub enum UvError {
         code: i32,
         stderr: String,
     },
+    Interrupted {
+        args: Vec<String>,
+    },
     InvalidTimeout(String),
 }
 
@@ -52,6 +200,9 @@ impl std::fmt::Display for UvError {
                 "`{}` did not finish within {timeout}s. Another uv process may be holding the cache lock; raise the limit with --timeout or UVCW_TIMEOUT.",
                 args.join(" ")
             ),
+            UvError::Interrupted { args } => {
+                write!(f, "Interrupted while running `{}`.", args.join(" "))
+            }
             UvError::Failed { args, code, stderr } => {
                 let tail = stderr
                     .lines()
@@ -157,7 +308,19 @@ impl Uv {
     }
 
     pub fn run(&self, args: &[&str], check: bool) -> Result<UvResult, UvError> {
+        self.run_with_interrupt(args, check, &INTERRUPTED)
+    }
+
+    pub fn run_with_interrupt(
+        &self,
+        args: &[&str],
+        check: bool,
+        interrupt_flag: &AtomicBool,
+    ) -> Result<UvResult, UvError> {
         let argv = self.argv(args);
+        if interrupt_flag.load(Ordering::Acquire) {
+            return Err(UvError::Interrupted { args: argv });
+        }
         let mut cmd = Command::new(&self.executable);
         cmd.args(&argv[1..])
             .stdout(Stdio::piped())
@@ -175,15 +338,20 @@ impl Uv {
 
         let out_handle = thread::spawn(move || pump(stdout, false));
         let err_handle = thread::spawn(move || pump(stderr, echo));
+        let mut guard = ChildGuard::new(child, out_handle, err_handle);
 
         let deadline = Instant::now().checked_add(Duration::from_secs_f64(self.timeout));
         let status = loop {
-            match child.try_wait() {
+            if interrupt_flag.load(Ordering::Acquire) {
+                guard.reap_and_join();
+                return Err(UvError::Interrupted { args: argv });
+            }
+            let wait_res = guard.child.as_mut().expect("child active").try_wait();
+            match wait_res {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        guard.reap_and_join();
                         return Err(UvError::Timeout {
                             args: argv,
                             timeout: self.timeout,
@@ -192,8 +360,7 @@ impl Uv {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.reap_and_join();
                     return Err(UvError::NotFound(format!(
                         "Could not wait on `{}`: {e}",
                         self.executable.display()
@@ -202,8 +369,7 @@ impl Uv {
             }
         };
 
-        let out_text = out_handle.join().unwrap_or_default();
-        let err_text = err_handle.join().unwrap_or_default();
+        let (status, out_text, err_text) = guard.finish(status);
         let code = status.code().unwrap_or(-1);
         let result = UvResult {
             args: argv.clone(),
@@ -278,17 +444,22 @@ fn pump<R: std::io::Read>(stream: Option<R>, echo_stderr: bool) -> String {
     };
     let mut buf = BufReader::new(reader);
     let mut sink = String::new();
-    let mut line = String::new();
-    while let Ok(n) = buf.read_line(&mut line) {
-        if n == 0 {
-            break;
+    let mut bytes = Vec::new();
+    loop {
+        match buf.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&bytes);
+                sink.push_str(&line);
+                if echo_stderr && !is_noise(&line) {
+                    let _ = std::io::stderr().write_all(&bytes);
+                    let _ = std::io::stderr().flush();
+                }
+                bytes.clear();
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        sink.push_str(&line);
-        if echo_stderr && !is_noise(&line) {
-            let _ = std::io::stderr().write_all(line.as_bytes());
-            let _ = std::io::stderr().flush();
-        }
-        line.clear();
     }
     sink
 }
@@ -313,5 +484,14 @@ mod tests {
             "error: Cache directory missing CACHEDIR.TAG"
         ));
         assert!(!is_cachedir_tag_error("error: permission denied"));
+    }
+
+    #[test]
+    fn pump_preserves_lines_after_invalid_utf8() {
+        let raw: &[u8] = b"warning: bad \xff\xfe bytes\n123456\n";
+        let out = pump(Some(raw), false);
+        assert!(out.contains("warning: bad "));
+        assert!(out.contains('\u{fffd}'));
+        assert!(out.ends_with("123456\n"));
     }
 }

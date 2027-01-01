@@ -180,11 +180,6 @@ pub fn build(layout: &CacheLayout, on_entry: &mut dyn FnMut(), record_links: boo
             }
             let path = entry.path();
             let package = package_from_parts(bucket, parts);
-            if let Some(pkg) = &package {
-                if let Some(ver) = version_from_parts(bucket, parts) {
-                    attribution.note_version(pkg, &ver);
-                }
-            }
             let Some(archive_id) = read_link(&path, archive_version) else {
                 return;
             };
@@ -192,6 +187,11 @@ pub fn build(layout: &CacheLayout, on_entry: &mut dyn FnMut(), record_links: boo
                 if !arch.join(&archive_id).is_dir() {
                     attribution.unresolved_links += 1;
                     return;
+                }
+            }
+            if let Some(pkg) = &package {
+                if let Some(ver) = version_from_parts(bucket, parts) {
+                    attribution.note_version(pkg, &ver);
                 }
             }
             if record_links {

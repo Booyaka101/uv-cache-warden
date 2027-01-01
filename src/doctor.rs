@@ -13,7 +13,7 @@ use crate::discovery::{check_cachedir_tag, discover_cache_dir, load_layout, PROT
 use crate::report;
 use crate::sizing::{format_size, POSIX};
 use crate::style::{labelled, Progress, Style};
-use crate::uvcmd::Uv;
+use crate::uvcmd::{is_interrupted, Uv};
 use crate::VERSION;
 
 pub const OK: &str = "ok";
@@ -92,6 +92,50 @@ fn parse_uv_version(raw: Option<&str>) -> Option<(u64, u64, u64)> {
     ))
 }
 
+/// Formats the Windows `NtfsDisableLastAccessUpdate` DWORD per MS-FSA bitfield rules:
+/// bit 0 (`0x1`) disables updates, bit 1 (`0x2`) selects system-managed vs user-managed,
+/// and bit 31 (`0x80000000`) marks extended bitfield flags initialized.
+pub fn format_ntfs_last_access_policy(data: u32) -> String {
+    let updates = if (data & 0x1) != 0 {
+        "updates disabled"
+    } else {
+        "updates enabled"
+    };
+    let managed = if (data & 0x2) != 0 {
+        "system-managed"
+    } else {
+        "user-managed"
+    };
+    format!("NtfsDisableLastAccessUpdate=0x{data:08x} ({managed}, {updates})")
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MNT_NOATIME: u32 = 0x1000_0000;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MNT_STRICTATIME: u32 = 0x8000_0000;
+
+#[cfg(any(not(windows), test))]
+fn format_mount_atime_policy(dev: &str, point: &str, opts: &[&str]) -> String {
+    let shown = if opts.is_empty() {
+        "default atime options".to_string()
+    } else {
+        opts.join(",")
+    };
+    format!("{dev} mounted at {point} with {shown}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn format_macos_atime_policy(dev: &str, point: &str, flags: u32) -> String {
+    let mut opts = Vec::new();
+    if (flags & MACOS_MNT_NOATIME) != 0 {
+        opts.push("noatime");
+    }
+    if (flags & MACOS_MNT_STRICTATIME) != 0 {
+        opts.push("strictatime");
+    }
+    format_mount_atime_policy(dev, point, &opts)
+}
+
 #[cfg(windows)]
 pub fn atime_policy(_path: &Path) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
@@ -122,23 +166,41 @@ pub fn atime_policy(_path: &Path) -> Option<String> {
         if rc != 0 {
             return None;
         }
-        Some(format!(
-            "NtfsDisableLastAccessUpdate={data} (updates {})",
-            if (data & 1) != 0 {
-                "disabled"
-            } else {
-                "enabled"
-            }
-        ))
+        Some(format_ntfs_last_access_policy(data))
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn atime_policy(path: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let c_path = CString::new(canonical.as_os_str().as_bytes()).ok()?;
+    // SAFETY: c_path is NUL-terminated and statfs fills the out buffer on 0 return.
+    unsafe {
+        let mut stat: MaybeUninit<libc::statfs> = MaybeUninit::zeroed();
+        if libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let stat = stat.assume_init();
+        let dev = CStr::from_ptr(stat.f_mntfromname.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        let point = CStr::from_ptr(stat.f_mntonname.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        Some(format_macos_atime_policy(&dev, &point, stat.f_flags))
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn atime_policy(path: &Path) -> Option<String> {
     proc_mounts_atime_policy(path, "/proc/self/mounts")
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn proc_mounts_atime_policy(path: &Path, mounts_path: &str) -> Option<String> {
     let text = std::fs::read_to_string(mounts_path).ok()?;
     let here = std::fs::canonicalize(path)
@@ -162,12 +224,7 @@ fn proc_mounts_atime_policy(path: &Path, mounts_path: &str) -> Option<String> {
         .split(',')
         .filter(|o| matches!(*o, "noatime" | "relatime" | "strictatime"))
         .collect();
-    let shown = if opts.is_empty() {
-        "default atime options".to_string()
-    } else {
-        opts.join(",")
-    };
-    Some(format!("{dev} mounted at {point} with {shown}"))
+    Some(format_mount_atime_policy(&dev, &point, &opts))
 }
 
 #[cfg(any(not(windows), test))]
@@ -234,9 +291,19 @@ pub fn diagnose(
                 uv_version_str = Some(ver);
                 uv_opt = Some(u);
             }
-            Err(e) => result.add("uv", FAIL, e.to_string(), Map::new()),
+            Err(e) => {
+                result.add("uv", FAIL, e.to_string(), Map::new());
+                if is_interrupted() {
+                    return result;
+                }
+            }
         },
-        Err(e) => result.add("uv", FAIL, e.to_string(), Map::new()),
+        Err(e) => {
+            result.add("uv", FAIL, e.to_string(), Map::new());
+            if is_interrupted() {
+                return result;
+            }
+        }
     }
 
     let (root, source) = match discover_cache_dir(uv_opt.as_ref(), cache_dir) {
@@ -572,5 +639,45 @@ mod tests {
         assert_eq!(parse_uv_version(Some("uv 0.14.0 (abc)")), Some((0, 14, 0)));
         assert_eq!(parse_uv_version(Some("uv 0.13.13")), Some((0, 13, 13)));
         assert_eq!(parse_uv_version(Some("no ver")), None);
+    }
+
+    #[test]
+    fn ntfs_last_access_bitfield_decoding() {
+        assert_eq!(
+            format_ntfs_last_access_policy(0x8000_0003),
+            "NtfsDisableLastAccessUpdate=0x80000003 (system-managed, updates disabled)"
+        );
+        assert_eq!(
+            format_ntfs_last_access_policy(0x8000_0002),
+            "NtfsDisableLastAccessUpdate=0x80000002 (system-managed, updates enabled)"
+        );
+        assert_eq!(
+            format_ntfs_last_access_policy(0x8000_0001),
+            "NtfsDisableLastAccessUpdate=0x80000001 (user-managed, updates disabled)"
+        );
+        assert_eq!(
+            format_ntfs_last_access_policy(0x8000_0000),
+            "NtfsDisableLastAccessUpdate=0x80000000 (user-managed, updates enabled)"
+        );
+        assert_eq!(
+            format_ntfs_last_access_policy(1),
+            "NtfsDisableLastAccessUpdate=0x00000001 (user-managed, updates disabled)"
+        );
+    }
+
+    #[test]
+    fn macos_statfs_atime_formatting() {
+        assert_eq!(
+            format_macos_atime_policy("/dev/disk3s5", "/System/Volumes/Data", MACOS_MNT_NOATIME),
+            "/dev/disk3s5 mounted at /System/Volumes/Data with noatime"
+        );
+        assert_eq!(
+            format_macos_atime_policy("/dev/disk3s5", "/", MACOS_MNT_STRICTATIME),
+            "/dev/disk3s5 mounted at / with strictatime"
+        );
+        assert_eq!(
+            format_macos_atime_policy("/dev/disk3s5", "/", 0),
+            "/dev/disk3s5 mounted at / with default atime options"
+        );
     }
 }

@@ -78,19 +78,23 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
         .checked_mul(mult)
         .ok_or_else(|| format!("Size is too large: '{text}'"))?;
     if !frac_part.is_empty() {
-        let frac: u128 = frac_part
-            .parse()
-            .map_err(|_| format!("Size is too large: '{text}'"))?;
-        let denom = 10u128
-            .checked_pow(frac_part.len() as u32)
-            .ok_or_else(|| format!("Size is too large: '{text}'"))?;
-        let frac_bytes = frac
-            .checked_mul(mult)
-            .ok_or_else(|| format!("Size is too large: '{text}'"))?
-            / denom;
-        scaled = scaled
-            .checked_add(frac_bytes)
-            .ok_or_else(|| format!("Size is too large: '{text}'"))?;
+        // Trim trailing zeros and cap at 18 digits: 10^18 * TiB fits well inside u128
+        // and preserves exact floor-to-byte precision for every supported unit.
+        let trimmed_frac = frac_part.trim_end_matches('0');
+        let capped_frac = &trimmed_frac[..trimmed_frac.len().min(18)];
+        if !capped_frac.is_empty() {
+            let frac: u128 = capped_frac
+                .parse()
+                .map_err(|_| format!("Size is too large: '{text}'"))?;
+            let denom = 10u128.pow(capped_frac.len() as u32);
+            let frac_bytes = frac
+                .checked_mul(mult)
+                .ok_or_else(|| format!("Size is too large: '{text}'"))?
+                / denom;
+            scaled = scaled
+                .checked_add(frac_bytes)
+                .ok_or_else(|| format!("Size is too large: '{text}'"))?;
+        }
     }
     u64::try_from(scaled).map_err(|_| format!("Size is too large: '{text}'"))
 }
@@ -465,6 +469,18 @@ mod tests {
         assert_eq!(
             parse_size("9007199254740993").unwrap(),
             9_007_199_254_740_993
+        );
+        assert_eq!(
+            parse_size("1.000000000000000000000000000000000000000GB").unwrap(),
+            1_000_000_000
+        );
+        assert_eq!(
+            parse_size("1.500000000000000000000000000000000000000GB").unwrap(),
+            1_500_000_000
+        );
+        assert_eq!(
+            parse_size("1.123456789012345678999999999999999999999GB").unwrap(),
+            1_123_456_789
         );
         assert!(parse_size("10ZZ").is_err());
         assert!(parse_size("abc").is_err());

@@ -10,7 +10,7 @@ use crate::discovery::{load_layout, CacheLayout, DiscoveryError};
 use crate::report::{self, Scan};
 use crate::sizing::{format_age, format_size, measure_tree, now_secs};
 use crate::style::{table, Align, Progress, Style};
-use crate::uvcmd::{is_cachedir_tag_error, Uv, UvError};
+use crate::uvcmd::{is_cachedir_tag_error, is_interrupted, Uv, UvError};
 
 pub const MAX_ROUNDS: usize = 10;
 pub const BOUND_MAX_SIZE: &str = "--max-size";
@@ -167,17 +167,50 @@ pub fn normalize_keep_pattern(raw: &str) -> String {
         let ch = chars[i];
         if ch == '[' {
             let mut j = i + 1;
-            if j < n && chars[j] == '!' {
+            let negated = j < n && chars[j] == '!';
+            if negated {
                 j += 1;
             }
+            let body_start = j;
             if j < n && chars[j] == ']' {
                 j += 1;
             }
             if let Some(rel) = chars[j..].iter().position(|&c| c == ']') {
                 let close = j + rel;
-                for &c in &chars[i..=close] {
-                    out.push(c.to_ascii_lowercase());
+                out.push('[');
+                if negated {
+                    out.push('!');
                 }
+                let mut has_delim = false;
+                let mut has_rbracket = false;
+                let mut body = String::new();
+                let mut k = body_start;
+                while k < close {
+                    if k + 2 < close && chars[k + 1] == '-' {
+                        body.push(chars[k].to_ascii_lowercase());
+                        body.push('-');
+                        body.push(chars[k + 2].to_ascii_lowercase());
+                        k += 3;
+                    } else {
+                        let c = chars[k];
+                        if c == ']' && k == body_start {
+                            has_rbracket = true;
+                        } else if matches!(c, '.' | '_' | '-') {
+                            has_delim = true;
+                        } else {
+                            body.push(c.to_ascii_lowercase());
+                        }
+                        k += 1;
+                    }
+                }
+                if has_rbracket {
+                    out.push(']');
+                }
+                out.push_str(&body);
+                if has_delim {
+                    out.push('-');
+                }
+                out.push(']');
                 i = close + 1;
                 continue;
             }
@@ -427,6 +460,7 @@ pub fn run(
     let mut measured_uv_checked = true;
     let mut evicted_names: Vec<String> = Vec::new();
     let mut evicted_set: HashSet<String> = HashSet::new();
+    let mut needs_final_prune = false;
 
     if initially_over && !opts.dry_run && opts.prune {
         if let Some(p) = progress.as_deref_mut() {
@@ -440,6 +474,11 @@ pub fn run(
     }
 
     for round_index in 0..MAX_ROUNDS {
+        if is_interrupted() {
+            return Err(Box::new(UvError::Interrupted {
+                args: vec!["gc".to_string()],
+            }));
+        }
         if current_scan.is_none() {
             layout = load_layout(&layout.root, &layout.source, true)?;
             let scanned = report::scan(
@@ -491,12 +530,18 @@ pub fn run(
         let round_start_size = current_size;
         let mut round_succeeded = 0usize;
         for candidate in to_evict {
+            if is_interrupted() {
+                return Err(Box::new(UvError::Interrupted {
+                    args: vec!["cache".to_string(), "clean".to_string(), candidate.name],
+                }));
+            }
             if evicted_set.insert(candidate.name.clone()) {
                 evicted_names.push(candidate.name.clone());
             }
             let outcome = uv.cache_clean(&candidate.name)?;
             if outcome.ok() {
                 round_succeeded += 1;
+                needs_final_prune = true;
                 result.evicted.push(Eviction {
                     name: candidate.name,
                     disk_bytes: candidate.disk_bytes,
@@ -516,7 +561,15 @@ pub fn run(
         }
 
         current_scan = None;
-        let (measured, uv_sz, checked) = measure(uv, &layout)?;
+        let (mut measured, mut uv_sz, mut checked) = measure(uv, &layout)?;
+        if measured > budget && round_succeeded > 0 && measured >= round_start_size && opts.prune {
+            // In files-v0 CAS caches, cleaning a package can leave bytes referenced until pruned.
+            let (p_uv_sz, p_checked) = run_prune(&mut result, "intermediate", uv, &layout)?;
+            measured = result.size_after;
+            uv_sz = p_uv_sz;
+            checked = p_checked;
+            needs_final_prune = false;
+        }
         measured_uv_size = uv_sz;
         measured_uv_checked = checked;
         current_size = measured;
@@ -526,7 +579,7 @@ pub fn run(
         }
     }
 
-    if !opts.dry_run && opts.prune && result.succeeded() > 0 {
+    if !opts.dry_run && opts.prune && needs_final_prune {
         if let Some(p) = progress {
             p.finish();
         }
@@ -914,5 +967,36 @@ mod tests {
         assert!(!fnmatchcase("numpy", &normalize_keep_pattern("nvidia-*")));
         assert!(fnmatchcase("zope-a", &normalize_keep_pattern("zope_[ab]")));
         assert!(!fnmatchcase("zope-c", &normalize_keep_pattern("zope_[ab]")));
+        assert_eq!(normalize_keep_pattern("foo[._]bar"), "foo[-]bar");
+        assert!(fnmatchcase(
+            "foo-bar",
+            &normalize_keep_pattern("foo[._]bar")
+        ));
+        assert!(!fnmatchcase(
+            "fooxbar",
+            &normalize_keep_pattern("foo[._]bar")
+        ));
+        assert_eq!(normalize_keep_pattern("foo[._a]bar"), "foo[a-]bar");
+        assert!(fnmatchcase(
+            "foo-bar",
+            &normalize_keep_pattern("foo[._a]bar")
+        ));
+        assert!(fnmatchcase(
+            "fooabar",
+            &normalize_keep_pattern("foo[._a]bar")
+        ));
+        assert!(!fnmatchcase(
+            "foo0bar",
+            &normalize_keep_pattern("foo[._a]bar")
+        ));
+        assert!(!fnmatchcase(
+            "foo-bar",
+            &normalize_keep_pattern("foo[!._]bar")
+        ));
+        assert!(fnmatchcase(
+            "fooxbar",
+            &normalize_keep_pattern("foo[!._]bar")
+        ));
+        assert_eq!(normalize_keep_pattern("foo[a-z._]bar"), "foo[a-z-]bar");
     }
 }
